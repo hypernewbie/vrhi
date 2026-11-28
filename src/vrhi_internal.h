@@ -291,6 +291,7 @@ struct vhSwapchain
     nvrhi::TextureHandle                headlessBackbufferHandle;
     bool                                isHeadless            = false;
     bool                                isMinimized           = false;
+    int                                 hdrMode               = 0; // Requested: 0 SDR, 1 HDR10, 2 scRGB.
 
     void*                               metalLayer            = nullptr; // Borrowed CAMetalLayer.
     void*                               metalDrawable         = nullptr; // Retained CAMetalDrawable.

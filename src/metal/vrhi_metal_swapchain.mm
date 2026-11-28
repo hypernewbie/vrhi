@@ -19,6 +19,7 @@
     IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 
+#import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
@@ -95,16 +96,25 @@ void vhSwapchainCreateMetal_Internal( vhSwapchain& sc, int width, int height )
         return;
     }
 
-    if ( !layer.device )
+    int mode = sc.hdrMode;
+    static CGColorSpaceRef s_hdr10ColourSpace = nullptr;
+    if ( mode == 1 )
     {
-        layer.device = ( __bridge id< MTLDevice > )g_vhMetalDevice->getNativeDevice().pointer;
-        layer.displaySyncEnabled = g_vhInit.vsync ? YES : NO;
-        layer.pixelFormat = g_vhInit.scrgb ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
-        if ( g_vhInit.scrgb )
+        NSScreen* screen = ( ( NSView* )layer.delegate ).window.screen ?: NSScreen.mainScreen;
+        if ( !screen || screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0 )
         {
-            layer.wantsExtendedDynamicRangeContent = YES;
+            VRHI_LOG( "vhSwapchainCreateMetal_Internal(): Screen has no EDR; using SDR.\n" );
+            mode = 0;
         }
+        else if ( !s_hdr10ColourSpace )
+            s_hdr10ColourSpace = CGColorSpaceCreateWithName( kCGColorSpaceITUR_2100_PQ );
     }
+
+    layer.device = ( __bridge id< MTLDevice > )g_vhMetalDevice->getNativeDevice().pointer;
+    layer.displaySyncEnabled = g_vhInit.vsync ? YES : NO;
+    layer.pixelFormat = mode == 2 ? MTLPixelFormatRGBA16Float : mode == 1 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
+    layer.colorspace = mode == 1 ? s_hdr10ColourSpace : nil;
+    layer.wantsExtendedDynamicRangeContent = mode != 0 ? YES : NO;
 
     // Allow copies from the backbuffer.
     layer.framebufferOnly = NO;

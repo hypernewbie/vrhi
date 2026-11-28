@@ -562,6 +562,7 @@ void vhInit( bool quiet )
         bool fragmentShadingRateEnabled = false;
         if ( g_vhInit.fragmentShadingRate )
             fragmentShadingRateEnabled = vkbPhys.enable_extension_if_present( VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME );
+        vkbPhys.enable_extension_if_present( VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME );
 
         bool presentWaitEnabled = false;
         if ( g_vhInit.presentWait )
@@ -963,6 +964,7 @@ vrhi_init_post_device:
         vhSwapchain& sc = g_vhSwapchains[id];
         sc.id = id;
         sc.surface = primarySurface;
+        sc.hdrMode = g_vhInit.scrgb ? 2 : ( g_vhInit.hdr10 ? 1 : 0 );
 
         if ( g_vhNullMode )
         {
@@ -1628,16 +1630,21 @@ glm::uvec2 vhGetWindowSize()
     return it->second.windowSize;
 }
 
-static VkSurfaceFormatKHR vhPickSwapchainFormat()
+static VkSurfaceFormatKHR vhPickSwapchainFormat( vhSwapchain& sc )
 {
-    if ( g_vhInit.scrgb )
-    {
-        if ( g_vhInit.hdr10 )
-            VRHI_LOG( "vhInit: scrgb and hdr10 both set; using scRGB.\n" );
+    if ( sc.hdrMode == 2 )
         return { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
+    if ( sc.hdrMode == 1 )
+    {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, nullptr );
+        std::vector< VkSurfaceFormatKHR > formats( count );
+        vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, formats.data() );
+        for ( const VkSurfaceFormatKHR& format : formats )
+            if ( format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT )
+                return format;
+        VRHI_LOG( "vhPickSwapchainFormat(): Surface has no HDR10; using SDR.\n" );
     }
-    if ( g_vhInit.hdr10 )
-        return { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
     return { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
 }
 
@@ -1696,7 +1703,7 @@ void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
     vkb::SwapchainBuilder builder( *g_vulkanBDevice, sc.surface );
     builder
         .set_desired_extent( width, height )
-        .set_desired_format( vhPickSwapchainFormat() )
+        .set_desired_format( vhPickSwapchainFormat( sc ) )
         .set_desired_present_mode( vhPickPresentMode() )
         .add_image_usage_flags( VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT )
         .set_old_swapchain( sc.swapchain );
@@ -1977,8 +1984,10 @@ void vhResize( int width, int height )
     if ( it == g_vhSwapchains.end() ) return;
     vhSwapchain& sc = it->second;
 
-    if ( sc.windowSize.x == ( uint32_t ) width && sc.windowSize.y == ( uint32_t ) height )
+    const int hdrMode = g_vhInit.scrgb ? 2 : ( g_vhInit.hdr10 ? 1 : 0 );
+    if ( sc.windowSize.x == ( uint32_t ) width && sc.windowSize.y == ( uint32_t ) height && sc.hdrMode == hdrMode )
         return;
+    sc.hdrMode = hdrMode;
 
     if ( g_vhNullMode )
     {
