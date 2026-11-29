@@ -391,6 +391,12 @@ void vhInit( bool quiet )
         if ( g_vhInit.renderdoc ) instBuilder.enable_extension( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
 
         instBuilder.enable_extension( VK_KHR_SURFACE_EXTENSION_NAME );
+        if ( !g_vhInit.headless )
+        {
+            auto sysInfo = vkb::SystemInfo::get_system_info();
+            if ( sysInfo && sysInfo.value().is_extension_available( VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME ) )
+                instBuilder.enable_extension( VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME );
+        }
 #ifdef __APPLE__
         if ( !g_vhInit.headless )
             instBuilder.enable_extension( VK_EXT_METAL_SURFACE_EXTENSION_NAME );
@@ -562,7 +568,6 @@ void vhInit( bool quiet )
         bool fragmentShadingRateEnabled = false;
         if ( g_vhInit.fragmentShadingRate )
             fragmentShadingRateEnabled = vkbPhys.enable_extension_if_present( VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME );
-        vkbPhys.enable_extension_if_present( VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME );
 
         bool presentWaitEnabled = false;
         if ( g_vhInit.presentWait )
@@ -981,13 +986,19 @@ vrhi_init_post_device:
         }
         else
         {
+            // A zero resolution keeps the surface or layer for the HDR queries; vhResize() creates the first backbuffer.
+            const bool deferred = g_vhInit.resolution.x <= 0 || g_vhInit.resolution.y <= 0;
             if ( g_vhInit.useMetal )
             {
                 sc.metalLayer = vhGetMetalLayer( g_vhInit.windowHandle, g_vhInit.macOSWindowIsNSView );
                 if ( sc.metalLayer )
                 {
-                    if ( !quiet ) VRHI_LOG( "    Creating Metal swapchain...\n" );
-                    vhSwapchainCreateMetal_Internal( sc, g_vhInit.resolution.x, g_vhInit.resolution.y );
+                    sc.isMinimized = true;
+                    if ( !deferred )
+                    {
+                        if ( !quiet ) VRHI_LOG( "    Creating Metal swapchain...\n" );
+                        sc.isMinimized = !vhSwapchainCreateMetal_Internal( sc, sc.hdrMode, g_vhInit.resolution.x, g_vhInit.resolution.y );
+                    }
                 }
                 else
                 {
@@ -998,21 +1009,28 @@ vrhi_init_post_device:
             }
             else
             {
-                if ( !quiet ) VRHI_LOG( "    Creating Swapchain...\n" );
-                vhSwapchainCreate_Internal( sc, g_vhInit.resolution.x, g_vhInit.resolution.y );
-                sc.currentSwapchainIndex = 0;
-
-                int imageCount = ( int ) sc.images.size();
-                if ( !g_vhInit.vsync )
+                sc.isMinimized = true;
+                if ( !deferred )
                 {
-                    g_vhFramesInFlight = imageCount;
-                    if ( g_vhFramesInFlight > VRHI_MAX_FRAMES_INFLIGHT ) g_vhFramesInFlight = VRHI_MAX_FRAMES_INFLIGHT;
+                    if ( !quiet ) VRHI_LOG( "    Creating Swapchain...\n" );
+                    if ( vhSwapchainCreate_Internal( sc, sc.hdrMode, g_vhInit.resolution.x, g_vhInit.resolution.y ) )
+                    {
+                        sc.isMinimized = false;
+                        sc.currentSwapchainIndex = 0;
+
+                        int imageCount = ( int ) sc.images.size();
+                        if ( !g_vhInit.vsync )
+                        {
+                            g_vhFramesInFlight = imageCount;
+                            if ( g_vhFramesInFlight > VRHI_MAX_FRAMES_INFLIGHT ) g_vhFramesInFlight = VRHI_MAX_FRAMES_INFLIGHT;
+                        }
+                        sc.acquireSemaphoreIndex = 0;
+                        VkResult acqResult = vkAcquireNextImageKHR( g_vulkanDevice, sc.swapchain, UINT64_MAX,
+                            sc.acquireSemaphores[sc.acquireSemaphoreIndex], VK_NULL_HANDLE, &sc.currentSwapchainIndex );
+                        if ( acqResult != VK_SUCCESS && acqResult != VK_SUBOPTIMAL_KHR )
+                            VRHI_LOG( "Warning: Initial acquire returned %d.\n", acqResult );
+                    }
                 }
-                sc.acquireSemaphoreIndex = 0;
-                VkResult acqResult = vkAcquireNextImageKHR( g_vulkanDevice, sc.swapchain, UINT64_MAX,
-                    sc.acquireSemaphores[sc.acquireSemaphoreIndex], VK_NULL_HANDLE, &sc.currentSwapchainIndex );
-                if ( acqResult != VK_SUCCESS && acqResult != VK_SUBOPTIMAL_KHR )
-                    VRHI_LOG( "Warning: Initial acquire returned %d.\n", acqResult );
             }
         }
         g_vhPrimarySwapchain = id;
@@ -1630,22 +1648,55 @@ glm::uvec2 vhGetWindowSize()
     return it->second.windowSize;
 }
 
-static VkSurfaceFormatKHR vhPickSwapchainFormat( vhSwapchain& sc )
+static VkSurfaceFormatKHR vhPickSwapchainFormat( int hdrMode )
 {
-    if ( sc.hdrMode == 2 )
+    if ( hdrMode == 2 )
         return { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
-    if ( sc.hdrMode == 1 )
-    {
-        uint32_t count = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, nullptr );
-        std::vector< VkSurfaceFormatKHR > formats( count );
-        vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, formats.data() );
-        for ( const VkSurfaceFormatKHR& format : formats )
-            if ( format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT )
-                return format;
-        VRHI_LOG( "vhPickSwapchainFormat(): Surface has no HDR10; using SDR.\n" );
-    }
+    if ( hdrMode == 1 )
+        return { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
     return { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+}
+
+bool vhIsSwapchainFormatSupported( const std::vector< VkSurfaceFormatKHR >& formats, int hdrMode )
+{
+    const VkSurfaceFormatKHR desired = vhPickSwapchainFormat( hdrMode );
+    for ( const VkSurfaceFormatKHR& format : formats )
+        if ( format.format == desired.format && format.colorSpace == desired.colorSpace )
+            return true;
+    return false;
+}
+
+static bool vhSurfaceHasSwapchainFormat( const vhSwapchain& sc, int hdrMode )
+{
+    uint32_t count = 0;
+    VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, nullptr );
+    if ( result != VK_SUCCESS || count == 0 ) return false;
+    std::vector< VkSurfaceFormatKHR > formats( count );
+    // VK_INCOMPLETE leaves the unwritten entries zeroed, which match no pair.
+    result = vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, formats.data() );
+    if ( result != VK_SUCCESS && result != VK_INCOMPLETE ) return false;
+    return vhIsSwapchainFormatSupported( formats, hdrMode );
+}
+
+static bool vhIsHDRSupported( int hdrMode )
+{
+    if ( !g_vhDevice ) return false;
+    auto it = g_vhSwapchains.find( g_vhPrimarySwapchain );
+    if ( it == g_vhSwapchains.end() ) return false;
+    vhSwapchain& sc = it->second;
+    if ( sc.isHeadless ) return false;
+    if ( g_vhInit.useMetal ) return sc.metalLayer && vhSwapchainSupportsHDRMetal_Internal( sc, hdrMode );
+    return sc.surface != VK_NULL_HANDLE && vhSurfaceHasSwapchainFormat( sc, hdrMode );
+}
+
+bool vhIsHDR10Supported()
+{
+    return vhIsHDRSupported( 1 );
+}
+
+bool vhIsScRGBSupported()
+{
+    return vhIsHDRSupported( 2 );
 }
 
 static VkPresentModeKHR vhPickPresentMode()
@@ -1674,8 +1725,14 @@ void* vhGetMetalLayer( void*, bool )
     return nullptr;
 }
 
-void vhSwapchainCreateMetal_Internal( vhSwapchain&, int, int )
+bool vhSwapchainCreateMetal_Internal( vhSwapchain&, int, int, int )
 {
+    return false;
+}
+
+bool vhSwapchainSupportsHDRMetal_Internal( vhSwapchain&, int )
+{
+    return false;
 }
 
 bool vhSwapchainPresentAndAcquireMetal_Internal( vhSwapchain&, uint64_t&, nvrhi::EventQueryHandle* )
@@ -1697,13 +1754,20 @@ void vhSwapchainReleaseTexture( vhTexture texture )
         g_vhTextureIDList.release( texture );
 }
 
-void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
+bool vhSwapchainCreate_Internal( vhSwapchain& sc, int hdrMode, int width, int height )
 {
+    const VkSurfaceFormatKHR format = vhPickSwapchainFormat( hdrMode );
+    if ( hdrMode != 0 && !vhSurfaceHasSwapchainFormat( sc, hdrMode ) )
+    {
+        VRHI_ERR( "vhSwapchainCreate_Internal(): Surface does not offer the %s format pair.\n", hdrMode == 2 ? "scRGB" : "HDR10" );
+        return false;
+    }
+
     // Build swapchain via vkb::SwapchainBuilder
     vkb::SwapchainBuilder builder( *g_vulkanBDevice, sc.surface );
     builder
         .set_desired_extent( width, height )
-        .set_desired_format( vhPickSwapchainFormat( sc ) )
+        .set_desired_format( format )
         .set_desired_present_mode( vhPickPresentMode() )
         .add_image_usage_flags( VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT )
         .set_old_swapchain( sc.swapchain );
@@ -1712,9 +1776,15 @@ void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
     if ( !swapRet )
     {
         VRHI_LOG( "Failed to create swapchain: %s\n", swapRet.error().message().c_str() );
-        return;
+        return false;
     }
     vkb::Swapchain vkbSwapchain = swapRet.value();
+
+    // vkb falls back to its first surface format when the desired pair is missing, so verify the HDR pair it chose.
+    const bool hdrMismatch = hdrMode != 0 && ( vkbSwapchain.image_format != format.format || vkbSwapchain.color_space != format.colorSpace );
+    if ( hdrMismatch )
+        VRHI_ERR( "vhSwapchainCreate_Internal(): Swapchain came up as format %d/%d instead of the requested %s pair.\n",
+            ( int ) vkbSwapchain.image_format, ( int ) vkbSwapchain.color_space, hdrMode == 2 ? "scRGB" : "HDR10" );
 
     if ( sc.swapchain != VK_NULL_HANDLE )
     {
@@ -1735,6 +1805,15 @@ void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
 
     if ( sc.swapchain != VK_NULL_HANDLE )
         vkDestroySwapchainKHR( g_vulkanDevice, sc.swapchain, nullptr );
+    sc.swapchain = VK_NULL_HANDLE;
+
+    if ( hdrMismatch )
+    {
+        // The build retired the old swapchain, so nothing remains to present until the next resize.
+        vkDestroySwapchainKHR( g_vulkanDevice, vkbSwapchain.swapchain, nullptr );
+        sc.isMinimized = true;
+        return false;
+    }
 
     sc.swapchain = vkbSwapchain.swapchain;
     sc.images = vkbSwapchain.get_images().value();
@@ -1772,6 +1851,7 @@ void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
     }
 
     sc.windowSize = glm::uvec2( vkbSwapchain.extent.width, vkbSwapchain.extent.height );
+    sc.colorSpace = vkbSwapchain.color_space;
 
     for ( auto sem : sc.acquireSemaphores )
     {
@@ -1795,6 +1875,7 @@ void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height )
         vkCreateSemaphore( g_vulkanDevice, &sci, nullptr, &sc.acquireSemaphores[i] );
     for ( int i = 0; i < newImageCount; ++i )
         vkCreateSemaphore( g_vulkanDevice, &sci, nullptr, &sc.presentSemaphores[i] );
+    return true;
 }
 
 void vhSwapchainDestroy_Internal( vhSwapchain& sc )
@@ -1934,8 +2015,12 @@ bool vhSwapchainPresentAndAcquire_Internal( vhSwapchain& sc, uint64_t& outInstan
         int w = ( int ) sc.windowSize.x;
         int h = ( int ) sc.windowSize.y;
         vhFinish();
-        vhSwapchainCreate_Internal( sc, w, h );
-        if ( sc.swapchain == VK_NULL_HANDLE || sc.acquireSemaphores.empty() ) return false;
+        if ( !vhSwapchainCreate_Internal( sc, sc.hdrMode, w, h ) )
+        {
+            // The out-of-date swapchain cannot present; vhResize() is the way back.
+            sc.isMinimized = true;
+            return false;
+        }
         std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
         sc.acquireSemaphoreIndex = 0;
         vkAcquireNextImageKHR( g_vulkanDevice, sc.swapchain, UINT64_MAX,
@@ -1966,46 +2051,50 @@ void vhSwapchainResizeHeadless_Internal( vhSwapchain& sc, int width, int height 
     sc.windowSize = glm::uvec2( width, height );
 }
 
-void vhResize( int width, int height )
+bool vhResize( int width, int height )
 {
     if ( !g_vhDevice )
     {
         VRHI_ERR( "vhResize(): Device not initialised.\n" );
-        return;
+        return false;
     }
 
     if ( width <= 0 || height <= 0 )
     {
         VRHI_ERR( "vhResize(): Invalid dimensions %dx%d. Dimensions must be positive.\n", width, height );
-        return;
+        return false;
     }
 
     auto it = g_vhSwapchains.find( g_vhPrimarySwapchain );
-    if ( it == g_vhSwapchains.end() ) return;
+    if ( it == g_vhSwapchains.end() ) return false;
     vhSwapchain& sc = it->second;
 
     const int hdrMode = g_vhInit.scrgb ? 2 : ( g_vhInit.hdr10 ? 1 : 0 );
-    if ( sc.windowSize.x == ( uint32_t ) width && sc.windowSize.y == ( uint32_t ) height && sc.hdrMode == hdrMode )
-        return;
-    sc.hdrMode = hdrMode;
+    if ( !sc.isMinimized && sc.windowSize.x == ( uint32_t ) width && sc.windowSize.y == ( uint32_t ) height && sc.hdrMode == hdrMode )
+        return true;
 
     if ( g_vhNullMode )
     {
+        sc.hdrMode = hdrMode;
+        sc.isMinimized = false;
         sc.windowSize = glm::uvec2( width, height );
-        return;
+        return true;
     }
 
     if ( sc.isHeadless )
     {
         vhSwapchainResizeHeadless_Internal( sc, width, height );
-        return;
+        sc.hdrMode = hdrMode;
+        sc.isMinimized = false;
+        return true;
     }
 
     if ( g_vhInit.useMetal )
     {
         vhFinish();
-        vhSwapchainCreateMetal_Internal( sc, width, height );
-        return;
+        if ( !vhSwapchainCreateMetal_Internal( sc, hdrMode, width, height ) ) return false;
+        sc.hdrMode = hdrMode;
+        return true;
     }
 
     VRHI_LOG( "Resizing swapchain to %dx%d\n", width, height );
@@ -2013,8 +2102,9 @@ void vhResize( int width, int height )
     // Flush all commands and wait for GPU idle for safety
     vhFinish();
 
-    vhSwapchainCreate_Internal( sc, width, height );
-    if ( sc.swapchain == VK_NULL_HANDLE || sc.acquireSemaphores.empty() ) return;
+    if ( !vhSwapchainCreate_Internal( sc, hdrMode, width, height ) ) return false;
+    sc.hdrMode = hdrMode;
+    sc.isMinimized = false;
     sc.currentSwapchainIndex = 0;
     sc.acquireSemaphoreIndex = 0;
     vkAcquireNextImageKHR( g_vulkanDevice, sc.swapchain, UINT64_MAX,
@@ -2032,6 +2122,7 @@ void vhResize( int width, int height )
     }
 
     VRHI_LOG( "Swapchain resized successfully to %dx%d\n", width, height );
+    return true;
 }
 
 vhSwapchainID vhCreateSwapchain( void* windowHandle, void* displayHandle, int width, int height )
@@ -2075,8 +2166,7 @@ vhSwapchainID vhCreateSwapchain( void* windowHandle, void* displayHandle, int wi
         }
         else
         {
-            vhSwapchainCreateMetal_Internal( sc, width, height );
-            if ( !sc.metalDrawable ) return VRHI_INVALID_SWAPCHAIN;
+            if ( !vhSwapchainCreateMetal_Internal( sc, sc.hdrMode, width, height ) ) return VRHI_INVALID_SWAPCHAIN;
         }
 
         g_vhSwapchains[id] = std::move( sc );
@@ -2108,8 +2198,7 @@ vhSwapchainID vhCreateSwapchain( void* windowHandle, void* displayHandle, int wi
         return id;
     }
 
-    vhSwapchainCreate_Internal( sc, width, height );
-    if ( sc.swapchain == VK_NULL_HANDLE )
+    if ( !vhSwapchainCreate_Internal( sc, sc.hdrMode, width, height ) )
     {
         vkDestroySurfaceKHR( g_vulkanInstance, sc.surface, nullptr );
         return VRHI_INVALID_SWAPCHAIN;
@@ -2186,12 +2275,11 @@ void vhResizeSwapchain( vhSwapchainID swapchain, int width, int height )
     vhFinish();
     if ( g_vhInit.useMetal )
     {
-        vhSwapchainCreateMetal_Internal( sc, width, height );
+        vhSwapchainCreateMetal_Internal( sc, sc.hdrMode, width, height );
         return;
     }
 
-    vhSwapchainCreate_Internal( sc, width, height );
-    if ( sc.swapchain == VK_NULL_HANDLE || sc.acquireSemaphores.empty() )
+    if ( !vhSwapchainCreate_Internal( sc, sc.hdrMode, width, height ) )
     {
         sc.isMinimized = true;
         sc.windowSize = glm::uvec2( 0, 0 );

@@ -36,6 +36,7 @@ extern bool g_testInit;
 extern bool g_testInitQuiet;
 extern std::atomic<int32_t> g_vhErrorCounter;
 extern nvrhi::Format vhNvFormatFromVkFormat( VkFormat vkFormat );
+extern bool vhIsSwapchainFormatSupported( const std::vector< VkSurfaceFormatKHR >& formats, int hdrMode );
 extern vhCmdBackendState g_vhCmdBackendState;
 
 class vhCmdBackendStateTest
@@ -289,6 +290,36 @@ UTEST( BackendInternal, VhNvFormatFromVkFormat_CoversSwapchainFormats )
     EXPECT_EQ( vhNvFormatFromVkFormat( VK_FORMAT_R16G16B16A16_SFLOAT ),      nvrhi::Format::RGBA16_FLOAT );
     EXPECT_EQ( vhNvFormatFromVkFormat( VK_FORMAT_B10G11R11_UFLOAT_PACK32 ),  nvrhi::Format::R11G11B10_FLOAT );
     EXPECT_EQ( vhNvFormatFromVkFormat( VK_FORMAT_R32G32B32A32_UINT ),        nvrhi::Format::UNKNOWN );
+}
+
+UTEST( BackendInternal, SwapchainFormatSupported_RequiresTheExactPair )
+{
+    const VkSurfaceFormatKHR sdr   = { VK_FORMAT_B8G8R8A8_UNORM,           VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    const VkSurfaceFormatKHR hdr10 = { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT };
+    const VkSurfaceFormatKHR scrgb = { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT };
+
+    EXPECT_TRUE( vhIsSwapchainFormatSupported( { sdr }, 0 ) );
+    EXPECT_TRUE( vhIsSwapchainFormatSupported( { sdr, hdr10 }, 1 ) );
+    EXPECT_TRUE( vhIsSwapchainFormatSupported( { sdr, scrgb }, 2 ) );
+
+    // No list, or an SDR-only list, supports no HDR mode; one HDR pair does not stand in for the other.
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( {}, 1 ) );
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { sdr }, 1 ) );
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { sdr }, 2 ) );
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { sdr, hdr10 }, 2 ) );
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { sdr, scrgb }, 1 ) );
+
+    // The right format in the wrong colour space is not the pair.
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR } }, 1 ) );
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( { { VK_FORMAT_R16G16B16A16_SFLOAT,      VK_COLOR_SPACE_HDR10_ST2084_EXT } }, 2 ) );
+
+    // The pair's fields split across two entries qualify for neither.
+    const std::vector< VkSurfaceFormatKHR > split =
+    {
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_B8G8R8A8_UNORM,           VK_COLOR_SPACE_HDR10_ST2084_EXT },
+    };
+    EXPECT_FALSE( vhIsSwapchainFormatSupported( split, 1 ) );
 }
 
 UTEST( BackendInternal, ResolveBindingSlot )

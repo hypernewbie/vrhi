@@ -610,6 +610,27 @@ UTEST( Window, HeadlessBackbufferInitShutdownChurn )
     }
 }
 
+UTEST( Window, HeadlessHDRQueriesUnsupported )
+{
+    TestEnsureShutdown();
+    EXPECT_FALSE( vhIsHDR10Supported() );
+    EXPECT_FALSE( vhIsScRGBSupported() );
+
+    g_vhInit.headless = true;
+    vhInit( false );
+    g_testInit = true;
+    vhTexture backbuffer = vhGetBackbuffer();
+    ASSERT_NE( backbuffer, VRHI_INVALID_HANDLE );
+
+    EXPECT_FALSE( vhIsHDR10Supported() );
+    EXPECT_FALSE( vhIsScRGBSupported() );
+    EXPECT_EQ( vhGetBackbuffer(), backbuffer );
+
+    TestEnsureShutdown();
+    EXPECT_FALSE( vhIsHDR10Supported() );
+    EXPECT_FALSE( vhIsScRGBSupported() );
+}
+
 UTEST( Window, ResizeDuringDraws )
 {
     if ( g_testInitDefaults.nullMode ) { UTEST_SKIP( "Resize during draws requires GPU" ); }
@@ -1084,9 +1105,9 @@ UTEST( Window, MetalFrameWaitsForSlot )
     void* nativeWindow;
     void* nativeDisplay;
     TestGetNativeWindowHandles( window.get(), nativeWindow, nativeDisplay );
-    TestInitWindowed( nativeWindow, nativeDisplay, 128, 128, false, true );
+    TestInitWindowed( nativeWindow, nativeDisplay, 128, 128 );
     ASSERT_NE( vhGetBackbuffer(), VRHI_INVALID_HANDLE );
-    EXPECT_EQ( vhGetTextureInfo( vhGetBackbuffer() ).format, nvrhi::Format::RGBA16_FLOAT );
+    EXPECT_EQ( vhGetTextureInfo( vhGetBackbuffer() ).format, nvrhi::Format::BGRA8_UNORM );
     vhFinish();
 
     // With one frame slot, vhFrame must wait for the frame it just submitted.
@@ -1149,5 +1170,156 @@ UTEST( Swapchain, PrimaryResizeWithLiveSecondary )
     vhDestroySwapchain( sc );
     TestEnsureShutdown();
     RGFW_window_close( secondary );
+    RGFW_window_close( primary );
+}
+
+UTEST( Swapchain, ZeroSizeInitDefersBackbuffer )
+{
+    if ( const char* reason = TestWindowSkipReason() ) UTEST_SKIP( reason );
+
+    RGFW_window* primary = TestCreateWindow( "VRHI Primary", 0, 0, 128, 128, RGFW_windowNoResize );
+    ASSERT_TRUE( primary != nullptr );
+
+    void* nativeWindow; void* nativeDisplay;
+    TestGetNativeWindowHandles( primary, nativeWindow, nativeDisplay );
+    TestInitWindowed( nativeWindow, nativeDisplay, 0, 0 );
+
+    EXPECT_EQ( vhGetWindowSize(), glm::uvec2( 0, 0 ) );
+    EXPECT_EQ( vhGetBackbuffer(), VRHI_INVALID_HANDLE );
+    EXPECT_FALSE( vhFrame() );
+    EXPECT_EQ( vhGetFrameNumber(), 0u );
+
+    // The queries read the live surface without acquiring an image or advancing a frame.
+    const bool hdr10 = vhIsHDR10Supported();
+    const bool scrgb = vhIsScRGBSupported();
+    EXPECT_EQ( vhGetBackbuffer(), VRHI_INVALID_HANDLE );
+    EXPECT_FALSE( vhFrame() );
+    EXPECT_EQ( vhGetFrameNumber(), 0u );
+
+    if ( !g_vhInit.useMetal )
+    {
+        const vhSwapchain& sc = g_vhSwapchains[g_vhPrimarySwapchain];
+        EXPECT_TRUE( sc.acquireSemaphores.empty() );
+        uint32_t count = 0;
+        ASSERT_EQ( vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, nullptr ), VK_SUCCESS );
+        std::vector< VkSurfaceFormatKHR > formats( count );
+        vkGetPhysicalDeviceSurfaceFormatsKHR( g_vulkanPhysicalDevice, sc.surface, &count, formats.data() );
+        bool enumeratedHDR10 = false;
+        bool enumeratedScRGB = false;
+        for ( const VkSurfaceFormatKHR& format : formats )
+        {
+            enumeratedHDR10 |= format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+            enumeratedScRGB |= format.format == VK_FORMAT_R16G16B16A16_SFLOAT && format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        }
+        EXPECT_EQ( hdr10, enumeratedHDR10 );
+        EXPECT_EQ( scrgb, enumeratedScRGB );
+    }
+
+    // Request a supported mode, otherwise SDR; the first vhResize() creates the swapchain in it.
+    g_vhInit.hdr10 = hdr10;
+    g_vhInit.scrgb = !hdr10 && scrgb;
+    const int hdrMode = g_vhInit.scrgb ? 2 : ( g_vhInit.hdr10 ? 1 : 0 );
+    EXPECT_TRUE( vhResize( 128, 128 ) );
+    EXPECT_EQ( vhGetWindowSize(), glm::uvec2( 128, 128 ) );
+    EXPECT_EQ( g_vhSwapchains[g_vhPrimarySwapchain].hdrMode, hdrMode );
+    if ( !g_vhInit.useMetal )
+        EXPECT_EQ( g_vhSwapchains[g_vhPrimarySwapchain].colorSpace, hdrMode == 2 ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : hdrMode == 1 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR );
+    vhTexture backbuffer = vhGetBackbuffer();
+    ASSERT_NE( backbuffer, VRHI_INVALID_HANDLE );
+    EXPECT_EQ( vhGetTextureInfo( backbuffer ).format, hdrMode == 2 ? nvrhi::Format::RGBA16_FLOAT : hdrMode == 1 ? nvrhi::Format::R10G10B10A2_UNORM : nvrhi::Format::BGRA8_UNORM );
+    TestClearWindowBackbuffer( backbuffer, 128, 128 );
+    EXPECT_TRUE( vhFrame() );
+    EXPECT_EQ( vhGetFrameNumber(), 1u );
+
+    TestEnsureShutdown();
+    RGFW_window_close( primary );
+}
+
+UTEST( Swapchain, UnsupportedHDRRequestKeepsSDR )
+{
+    if ( const char* reason = TestWindowSkipReason() ) UTEST_SKIP( reason );
+
+    RGFW_window* primary = TestCreateWindow( "VRHI Primary", 0, 0, 128, 128, RGFW_windowNoResize );
+    ASSERT_TRUE( primary != nullptr );
+
+    void* nativeWindow; void* nativeDisplay;
+    TestGetNativeWindowHandles( primary, nativeWindow, nativeDisplay );
+    TestInitWindowed( nativeWindow, nativeDisplay, 0, 0 );
+    const bool requestScRGB = vhIsHDR10Supported();
+    if ( requestScRGB && vhIsScRGBSupported() ) UTEST_SKIP( "Surface reports both HDR modes" );
+    ASSERT_TRUE( vhResize( 128, 128 ) );
+
+    // The unsupported mode is requested at the working SDR swapchain's own size.
+    g_vhInit.scrgb = requestScRGB;
+    g_vhInit.hdr10 = !requestScRGB;
+    TestLogCapture logs;
+    EXPECT_FALSE( vhResize( 128, 128 ) );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 1 );
+    EXPECT_TRUE( logs.Contains( requestScRGB ? "scRGB" : "HDR10" ) );
+
+    EXPECT_EQ( vhGetWindowSize(), glm::uvec2( 128, 128 ) );
+    EXPECT_EQ( g_vhSwapchains[g_vhPrimarySwapchain].hdrMode, 0 );
+    vhTexture backbuffer = vhGetBackbuffer();
+    ASSERT_NE( backbuffer, VRHI_INVALID_HANDLE );
+    EXPECT_EQ( vhGetTextureInfo( backbuffer ).format, nvrhi::Format::BGRA8_UNORM );
+    TestClearWindowBackbuffer( backbuffer, 128, 128 );
+    EXPECT_TRUE( vhFrame() );
+
+    g_vhInit.scrgb = false;
+    g_vhInit.hdr10 = false;
+    EXPECT_TRUE( vhResize( 128, 128 ) );
+    TestClearWindowBackbuffer( vhGetBackbuffer(), 128, 128 );
+    EXPECT_TRUE( vhFrame() );
+
+    TestEnsureShutdown();
+    RGFW_window_close( primary );
+}
+
+UTEST( Swapchain, UnsupportedHDRInitRecoversOnResize )
+{
+    if ( const char* reason = TestWindowSkipReason() ) UTEST_SKIP( reason );
+
+    RGFW_window* primary = TestCreateWindow( "VRHI Primary", 0, 0, 128, 128, RGFW_windowNoResize );
+    ASSERT_TRUE( primary != nullptr );
+
+    void* nativeWindow; void* nativeDisplay;
+    TestGetNativeWindowHandles( primary, nativeWindow, nativeDisplay );
+    TestInitWindowed( nativeWindow, nativeDisplay, 0, 0 );
+    const bool requestScRGB = vhIsHDR10Supported();
+    if ( requestScRGB && vhIsScRGBSupported() ) UTEST_SKIP( "Surface reports both HDR modes" );
+
+    // A positive-size init with an unsupported request leaves a usable device without a swapchain.
+    TestEnsureShutdown();
+    g_vhInit = vhInitData{};
+    g_vhInit.resolution = glm::ivec2( 128, 128 );
+    g_vhInit.windowHandle = nativeWindow;
+    g_vhInit.displayHandle = nativeDisplay;
+    g_vhInit.headless = false;
+    g_vhInit.useMetal = g_testInitDefaults.useMetal;
+    g_vhInit.scrgb = requestScRGB;
+    g_vhInit.hdr10 = !requestScRGB;
+    TestLogCapture logs;
+    vhInit( false );
+    g_testInit = true;
+
+    EXPECT_GE( logs.ErrorCount(), 1 );
+    EXPECT_TRUE( logs.Contains( requestScRGB ? "scRGB" : "HDR10" ) );
+    EXPECT_EQ( vhGetWindowSize(), glm::uvec2( 0, 0 ) );
+    EXPECT_EQ( vhGetBackbuffer(), VRHI_INVALID_HANDLE );
+    EXPECT_FALSE( vhFrame() );
+    EXPECT_GT( g_vhFramesInFlight, 0 );
+    EXPECT_EQ( g_vhFrameInstances.size(), ( size_t ) g_vhFramesInFlight );
+
+    g_vhInit.scrgb = false;
+    g_vhInit.hdr10 = false;
+    EXPECT_TRUE( vhResize( 128, 128 ) );
+    vhTexture backbuffer = vhGetBackbuffer();
+    ASSERT_NE( backbuffer, VRHI_INVALID_HANDLE );
+    EXPECT_EQ( vhGetTextureInfo( backbuffer ).format, nvrhi::Format::BGRA8_UNORM );
+    TestClearWindowBackbuffer( backbuffer, 128, 128 );
+    EXPECT_TRUE( vhFrame() );
+
+    TestEnsureShutdown();
     RGFW_window_close( primary );
 }

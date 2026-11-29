@@ -366,6 +366,26 @@ UTEST( NullDevice, Resize )
     g_vhInit = g_testInitDefaults;
 }
 
+UTEST( NullDevice, HDRQueriesUnsupported )
+{
+    TestEnsureShutdown();
+
+    g_vhInit = vhInitData{};
+    g_vhInit.nullMode = true;
+    vhInit( true );
+
+    vhTexture backbuffer = vhGetBackbuffer();
+    ASSERT_NE( backbuffer, VRHI_INVALID_HANDLE );
+    EXPECT_FALSE( vhIsHDR10Supported() );
+    EXPECT_FALSE( vhIsScRGBSupported() );
+    EXPECT_EQ( vhGetBackbuffer(), backbuffer );
+
+    vhShutdown( true );
+
+    // Restore defaults so subsequent tests don't inherit nullMode.
+    g_vhInit = g_testInitDefaults;
+}
+
 UTEST( Swapchain, CreateDestroy )
 {
     TestEnsureShutdown();

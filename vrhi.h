@@ -94,7 +94,12 @@ struct vhInitData
     bool headless = true;
     bool vsync = true;
 
-    // Display configuration. Format and present-mode requests are best-effort; vkb falls back to its default if the surface doesn't expose them.
+    // Display configuration. HDR is strict: the surface must offer the exact HDR10/scRGB pair or vhInit()/vhResize()
+    // fail; SDR is never substituted. scrgb beats hdr10. Present-mode requests are best-effort.
+    //     g_vhInit.resolution = glm::ivec2( 0, 0 );   // surface only, no swapchain yet
+    //     vhInit();
+    //     g_vhInit.hdr10 = vhIsHDR10Supported();      // ask the surface before committing
+    //     vhResize( width, height );                  // creates the swapchain in that mode
     bool hdr10 = false;
     bool scrgb = false;
     bool mailbox = false;
@@ -776,6 +781,7 @@ constexpr uint32_t VRHI_DRAW_INDIRECT_COUNT = ( 1u << 2 );
 //
 // Must be called before any other RHI functions. Uses `g_vhInit` for configuration.
 // If windowHandle is provided in g_vhInit, a swapchain will be created.
+// A (0, 0) resolution keeps only the surface, for the HDR queries; the first vhResize() creates the swapchain.
 void vhInit( bool quiet = false );
 
 // Shuts down the Vulkan RHI and stops the backend command thread.
@@ -807,8 +813,13 @@ vhPSOCacheKey vhGetPSOCacheKey();
 bool vhFrame();
 
 // Returns the texture handle for the current backbuffer of the swapchain.
-// Returns VRHI_INVALID_HANDLE if in headless mode.
+// Returns VRHI_INVALID_HANDLE before init, after shutdown, or until the first vhResize() after a (0, 0) init.
 vhTexture vhGetBackbuffer();
+
+// True when the primary window's surface advertises the HDR10 pair (A2B10G10R10_UNORM + HDR10_ST2084). False without a window.
+bool vhIsHDR10Supported();
+// True when the primary window's surface advertises the scRGB pair (R16G16B16A16_SFLOAT + EXTENDED_SRGB_LINEAR).
+bool vhIsScRGBSupported();
 
 // Waits up to timeoutNs for the present identified by presentId to complete on vrhi's swapchain.
 // Returns VK_ERROR_EXTENSION_NOT_PRESENT if VK_KHR_present_wait was not enabled at init.
@@ -968,12 +979,14 @@ void vhEnumerateProfileScopes( void (*cb)( const char* name, void* user ), void*
 // VIDL_GENERATE
 void vhResizeCleanup();
 
-// Resizes the window swapchain to the specified dimensions.
-// This performs a full GPU flush for safety. Performance is not critical during resize operations.
-void vhResize( int width, int height );
+// Resizes the window swapchain. Also the HDR on/off switch: set g_vhInit.hdr10/scrgb, call it, same size is fine.
+//     g_vhInit.hdr10 = true;
+//     if ( !vhResize( width, height ) ) g_vhInit.hdr10 = false;   // surface lacks the pair; old swapchain still runs
+// Statement calls can ignore the result. Full GPU flush; not performance critical.
+bool vhResize( int width, int height );
 
 // Creates an additional swapchain for a secondary native window. Returns VRHI_INVALID_SWAPCHAIN on failure.
-// Inherits vsync/present-mode/format from g_vhInit. A successful call does an initial acquire so
+// Inherits vsync/present-mode from g_vhInit and uses the SDR format. A successful call does an initial acquire so
 // vhGetSwapchainBackbuffer is immediately usable. The primary swapchain (created by vhInit) is unaffected.
 vhSwapchainID vhCreateSwapchain( void* windowHandle, void* displayHandle, int width, int height );
 

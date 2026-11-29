@@ -46,9 +46,19 @@ static bool vhAcquireMetalDrawable( vhSwapchain& sc )
     {
         CAMetalLayer* layer = ( CAMetalLayer* )sc.metalLayer;
         id< CAMetalDrawable > drawable = [layer nextDrawable];
-        if ( !drawable ) return false;
+        if ( !drawable )
+        {
+            VRHI_ERR( "vhAcquireMetalDrawable(): No drawable for the layer.\n" );
+            return false;
+        }
 
         id< MTLTexture > texture = drawable.texture;
+        if ( texture.pixelFormat != layer.pixelFormat )
+        {
+            VRHI_ERR( "vhAcquireMetalDrawable(): Drawable format %lu does not match the layer's %lu.\n",
+                ( unsigned long )texture.pixelFormat, ( unsigned long )layer.pixelFormat );
+            return false;
+        }
         nvrhi::TextureDesc desc;
         desc.width = ( uint32_t )texture.width;
         desc.height = ( uint32_t )texture.height;
@@ -87,39 +97,60 @@ static bool vhAcquireMetalDrawable( vhSwapchain& sc )
     }
 }
 
-void vhSwapchainCreateMetal_Internal( vhSwapchain& sc, int width, int height )
+// Null unless the layer's screen has EDR potential and the mode's colour space exists.
+static CGColorSpaceRef vhMetalHDRColourSpace( CAMetalLayer* layer, int hdrMode )
+{
+    NSView* view = [layer.delegate isKindOfClass:[NSView class]] ? ( NSView* )layer.delegate : nil;
+    NSScreen* screen = view.window.screen;
+    if ( !screen || screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0 )
+        return nullptr;
+
+    static CGColorSpaceRef s_hdr10ColourSpace = nullptr;
+    static CGColorSpaceRef s_scrgbColourSpace = nullptr;
+    if ( hdrMode == 1 )
+    {
+        if ( !s_hdr10ColourSpace ) s_hdr10ColourSpace = CGColorSpaceCreateWithName( kCGColorSpaceITUR_2100_PQ );
+        return s_hdr10ColourSpace;
+    }
+    if ( !s_scrgbColourSpace ) s_scrgbColourSpace = CGColorSpaceCreateWithName( kCGColorSpaceExtendedLinearSRGB );
+    return s_scrgbColourSpace;
+}
+
+bool vhSwapchainSupportsHDRMetal_Internal( vhSwapchain& sc, int hdrMode )
+{
+    return vhMetalHDRColourSpace( ( CAMetalLayer* )sc.metalLayer, hdrMode ) != nullptr;
+}
+
+bool vhSwapchainCreateMetal_Internal( vhSwapchain& sc, int hdrMode, int width, int height )
 {
     CAMetalLayer* layer = ( CAMetalLayer* )sc.metalLayer;
     if ( !layer )
     {
         VRHI_ERR( "vhSwapchainCreateMetal_Internal(): No CAMetalLayer for the swapchain.\n" );
-        return;
+        return false;
     }
 
-    int mode = sc.hdrMode;
-    static CGColorSpaceRef s_hdr10ColourSpace = nullptr;
-    if ( mode == 1 )
+    CGColorSpaceRef colourSpace = nullptr;
+    if ( hdrMode != 0 )
     {
-        NSScreen* screen = ( ( NSView* )layer.delegate ).window.screen ?: NSScreen.mainScreen;
-        if ( !screen || screen.maximumPotentialExtendedDynamicRangeColorComponentValue <= 1.0 )
+        colourSpace = vhMetalHDRColourSpace( layer, hdrMode );
+        if ( !colourSpace )
         {
-            VRHI_LOG( "vhSwapchainCreateMetal_Internal(): Screen has no EDR; using SDR.\n" );
-            mode = 0;
+            VRHI_ERR( "vhSwapchainCreateMetal_Internal(): The layer's screen cannot show %s.\n", hdrMode == 2 ? "scRGB" : "HDR10" );
+            return false;
         }
-        else if ( !s_hdr10ColourSpace )
-            s_hdr10ColourSpace = CGColorSpaceCreateWithName( kCGColorSpaceITUR_2100_PQ );
     }
 
     layer.device = ( __bridge id< MTLDevice > )g_vhMetalDevice->getNativeDevice().pointer;
     layer.displaySyncEnabled = g_vhInit.vsync ? YES : NO;
-    layer.pixelFormat = mode == 2 ? MTLPixelFormatRGBA16Float : mode == 1 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
-    layer.colorspace = mode == 1 ? s_hdr10ColourSpace : nil;
-    layer.wantsExtendedDynamicRangeContent = mode != 0 ? YES : NO;
+    layer.pixelFormat = hdrMode == 2 ? MTLPixelFormatRGBA16Float : hdrMode == 1 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
+    layer.colorspace = colourSpace;
+    layer.wantsExtendedDynamicRangeContent = hdrMode != 0 ? YES : NO;
 
     // Allow copies from the backbuffer.
     layer.framebufferOnly = NO;
     layer.drawableSize = CGSizeMake( width, height );
-    vhAcquireMetalDrawable( sc );
+    return vhAcquireMetalDrawable( sc );
 }
 
 // Schedule the present before the command-list flush commits it.

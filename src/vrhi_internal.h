@@ -291,23 +291,26 @@ struct vhSwapchain
     nvrhi::TextureHandle                headlessBackbufferHandle;
     bool                                isHeadless            = false;
     bool                                isMinimized           = false;
-    int                                 hdrMode               = 0; // Requested: 0 SDR, 1 HDR10, 2 scRGB.
+    int                                 hdrMode               = 0; // Active: 0 SDR, 1 HDR10, 2 scRGB.
+    VkColorSpaceKHR                     colorSpace            = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 
     void*                               metalLayer            = nullptr; // Borrowed CAMetalLayer.
     void*                               metalDrawable         = nullptr; // Retained CAMetalDrawable.
     nvrhi::EventQueryHandle             metalFrameQueries[VRHI_MAX_FRAMES_INFLIGHT];
 };
 
-void vhSwapchainCreate_Internal( vhSwapchain& sc, int width, int height );
+// Applies hdrMode; sc.hdrMode and the size are committed only on success.
+bool vhSwapchainCreate_Internal( vhSwapchain& sc, int hdrMode, int width, int height );
 void vhSwapchainDestroy_Internal( vhSwapchain& sc );
 bool vhSwapchainPresentAndAcquire_Internal( vhSwapchain& sc, uint64_t& outInstance );
 void vhSwapchainResizeHeadless_Internal( vhSwapchain& sc, int width, int height );
 void vhSwapchainReleaseTexture( vhTexture texture );
 
 void* vhGetMetalLayer( void* windowHandle, bool macOSWindowIsNSView );
-void vhSwapchainCreateMetal_Internal( vhSwapchain& sc, int width, int height );
+bool vhSwapchainCreateMetal_Internal( vhSwapchain& sc, int hdrMode, int width, int height );
 bool vhSwapchainPresentAndAcquireMetal_Internal( vhSwapchain& sc, uint64_t& outInstance, nvrhi::EventQueryHandle* frameQuery = nullptr );
 void vhSwapchainDestroyMetal_Internal( vhSwapchain& sc );
+bool vhSwapchainSupportsHDRMetal_Internal( vhSwapchain& sc, int hdrMode );
 
 extern std::unordered_map< vhSwapchainID, vhSwapchain > g_vhSwapchains;
 extern vhSwapchainID g_vhPrimarySwapchain;
