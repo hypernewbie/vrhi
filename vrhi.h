@@ -178,7 +178,7 @@ extern std::atomic<int32_t> g_vhPSOCompileCounter;
 // --------------------------------------------------------------------------
 
 #define VRHI_VERSION_MAJOR 0
-#define VRHI_VERSION_MINOR 13
+#define VRHI_VERSION_MINOR 14
 #define VRHI_VERSION_PATCH 0
 
 #define VRHI_INVALID_HANDLE 0xFFFFFFFF
