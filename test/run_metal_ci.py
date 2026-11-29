@@ -108,7 +108,8 @@ def check_output(output: str, returncode: int) -> list[str]:
             "Window.SwapchainClear", "Window.ResizeSwapchain", "Swapchain.ZeroSizeCreateThenRestore",
             "Swapchain.ResizeDoesNotAccumulateTextureIDs", "Swapchain.RenderResizeRenderSecondary",
             "Swapchain.SemaphoreArraysCoverFrameSlots", "Window.MetalFrameWaitsForSlot",
-            "Swapchain.PrimaryResizeWithLiveSecondary",
+            "Swapchain.PrimaryResizeWithLiveSecondary", "Swapchain.ZeroSizeInitDefersBackbuffer",
+            "Swapchain.UnsupportedHDRRequestKeepsSDR", "Swapchain.UnsupportedHDRInitRecoversOnResize",
         }:
             allowed.setdefault(name, set()).add("CI environment detected, skipping window test")
     for block in re.split(r"(?=^\[\s*RUN\s*\] \S+$)", output, flags=re.MULTILINE):
