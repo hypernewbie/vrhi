@@ -108,6 +108,14 @@ namespace
 
         return true;
     }
+
+    // Some software drivers reject their own cache export (Mesa 26.2.4 lavapipe returns a blob
+    // shorter than its header, which vrhi refuses), so persistence cannot be exercised there.
+    bool ExportPipelineCache()
+    {
+        std::vector< uint8_t > blob;
+        return vhGetPSOCache( blob, false );
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -129,6 +137,7 @@ UTEST( RHI, PSOCache_RoundTrip )
     g_vhInit.psoCacheInitialData.clear();
     vhInit( g_testInitQuiet );
     ASSERT_NE( g_vhDevice.Get(), nullptr );
+    if ( TestIsSoftwareVulkan() && !ExportPipelineCache() ) { UTEST_SKIP( "Driver rejects its own pipeline cache export." ); }
     ASSERT_TRUE( BuildNComputePSOsDirect( N ) );
 
     std::vector< uint8_t > blob;
@@ -193,6 +202,7 @@ UTEST( RHI, PSOCache_NoFlushSizeMatchesBlob )
     g_vhInit.psoCacheInitialData.clear();
     vhInit( g_testInitQuiet );
     ASSERT_NE( g_vhDevice.Get(), nullptr );
+    if ( TestIsSoftwareVulkan() && !ExportPipelineCache() ) { UTEST_SKIP( "Driver rejects its own pipeline cache export." ); }
     ASSERT_TRUE( BuildNComputePSOsDirect( 4 ) );
 
     std::vector< uint8_t > blob;
@@ -255,6 +265,7 @@ UTEST( RHI, PSOCache_ConcurrentQueryDuringPipelineCreation )
     g_vhInit.psoCacheInitialData.clear();
     vhInit( g_testInitQuiet );
     ASSERT_NE( g_vhDevice.Get(), nullptr );
+    if ( TestIsSoftwareVulkan() && !ExportPipelineCache() ) { UTEST_SKIP( "Driver rejects its own pipeline cache export." ); }
 
     // Distinct compute programs; each first dispatch makes the backend thread compile a new driver
     // pipeline, mutating the same cache the worker thread queries.
@@ -384,6 +395,7 @@ UTEST( Bench, PSOCache_ColdVsWarm )
     g_vhInit.psoCacheInitialData.clear();
     vhInit( g_testInitQuiet );
     ASSERT_NE( g_vhDevice.Get(), nullptr );
+    if ( TestIsSoftwareVulkan() && !ExportPipelineCache() ) { UTEST_SKIP( "Driver rejects its own pipeline cache export." ); }
 
     auto t0 = std::chrono::steady_clock::now();
     ASSERT_TRUE( BuildNComputePSOsDirect( N ) );

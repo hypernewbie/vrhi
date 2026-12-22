@@ -549,6 +549,11 @@ endif()
              "UBSAN_OPTIONS=print_stacktrace=1"
              "TSAN_OPTIONS=halt_on_error=0 ignore_noninstrumented_modules=1"
          )
+         # LeakSanitizer reports the driver's process-lifetime state as leaks after the loader unloads
+         # the ICD at vkDestroyInstance (Mesa 26.2.4 lavapipe). Keep ICDs loaded so it stays reachable.
+         if( UNIX AND NOT APPLE )
+             list( APPEND _vh_test_env "VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1" )
+         endif()
          # lld-link doesn't rpath the ASan runtime DLL it force-links, so prepend
          # its directory to PATH for the test. ; inside the PATH value is escaped
          # (\;) so CMake's ;-list ENVIRONMENT property keeps it as one element.
