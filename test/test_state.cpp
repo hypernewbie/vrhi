@@ -518,21 +518,21 @@ UTEST_F( State, Hashing_InputLayout )
     nvrhi::InputLayoutHandle layout1;
     {
         std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        layout1 = g_vhDevice->createInputLayout( attrs1.data(), ( uint32_t ) attrs1.size(), nullptr );
+        layout1 = g_vhDevice->createInputLayout( attrs1.data(), ( uint32_t ) attrs1.size() );
     }
 
     std::vector<nvrhi::VertexAttributeDesc> attrs2 = { attr1, attr2 };
     nvrhi::InputLayoutHandle layout2;
     {
         std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        layout2 = g_vhDevice->createInputLayout( attrs2.data(), ( uint32_t ) attrs2.size(), nullptr );
+        layout2 = g_vhDevice->createInputLayout( attrs2.data(), ( uint32_t ) attrs2.size() );
     }
 
     std::vector<nvrhi::VertexAttributeDesc> attrs3 = { attr2, attr1 };
     nvrhi::InputLayoutHandle layout3;
     {
         std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        layout3 = g_vhDevice->createInputLayout( attrs3.data(), ( uint32_t ) attrs3.size(), nullptr );
+        layout3 = g_vhDevice->createInputLayout( attrs3.data(), ( uint32_t ) attrs3.size() );
     }
 
     ASSERT_NE( layout1, nullptr );

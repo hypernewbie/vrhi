@@ -850,7 +850,7 @@ bool vhCmdBackendState::BE_PresubmitCommon_PipelineDesc(
                 else
                 {
                     std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
-                    nvrhi::InputLayoutHandle layout = g_vhDevice->createInputLayout( s_attributes.data(), ( uint32_t ) s_attributes.size(), vertexShader->handle );
+                    nvrhi::InputLayoutHandle layout = g_vhDevice->createInputLayout( s_attributes.data(), ( uint32_t ) s_attributes.size() );
                     s_inputLayoutCache[ attrHash ] = layout;
                     graphicsPipelineDesc->inputLayout = layout;
                 }

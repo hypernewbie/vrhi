@@ -333,7 +333,7 @@ public:
     nvrhi::ShaderHandle createShaderSpecialization( nvrhi::IShader* baseShader, const nvrhi::ShaderSpecialization*, uint32_t ) override { return nvrhi::ShaderHandle::Create( new vhNullShader( baseShader->getDesc() ) ); }
     nvrhi::ShaderLibraryHandle createShaderLibrary( const void*, size_t ) override { return nvrhi::ShaderLibraryHandle::Create( new vhNullShaderLibrary() ); }
     nvrhi::SamplerHandle createSampler( const nvrhi::SamplerDesc& desc ) override { return nvrhi::SamplerHandle::Create( new vhNullSampler( desc ) ); }
-    nvrhi::InputLayoutHandle createInputLayout( const nvrhi::VertexAttributeDesc*, uint32_t, nvrhi::IShader* ) override { return nvrhi::InputLayoutHandle::Create( new vhNullInputLayout() ); }
+    nvrhi::InputLayoutHandle createInputLayout( const nvrhi::VertexAttributeDesc*, uint32_t ) override { return nvrhi::InputLayoutHandle::Create( new vhNullInputLayout() ); }
     nvrhi::EventQueryHandle createEventQuery() override { return nvrhi::EventQueryHandle::Create( new vhNullEventQuery() ); }
     void setEventQuery( nvrhi::IEventQuery*, nvrhi::CommandQueue ) override {}
     bool pollEventQuery( nvrhi::IEventQuery* ) override { return true; }
