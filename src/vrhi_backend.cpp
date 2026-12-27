@@ -1982,6 +1982,33 @@ bool vhCmdBackendState::BE_PreSubmitCommon_State(
     return true;
 }
 
+// Tags the draw or dispatch that follows with its state ID, then clears the tag so later commands don't inherit it.
+struct vhStateAnnotation
+{
+    VkCommandBuffer cmdbuf = VK_NULL_HANDLE;
+
+    vhStateAnnotation( nvrhi::ICommandList* cmdlist, vhStateId stateId )
+    {
+        if ( g_vhRenderDocVersion < eRENDERDOC_API_Version_1_7_0 || !g_vhRenderDoc->SetCommandAnnotation ) return;
+
+        cmdbuf = ( VkCommandBuffer ) cmdlist->getNativeObject( nvrhi::ObjectTypes::VK_CommandBuffer ).pointer;
+        if ( !cmdbuf ) return;
+
+        RENDERDOC_AnnotationValue value = {};
+        value.uint64 = stateId;
+        auto device = RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE( g_vulkanInstance );
+        if ( g_vhRenderDoc->SetCommandAnnotation( device, cmdbuf, "vrhi.state", eRENDERDOC_UInt64, 0, &value ) != 0 )
+            cmdbuf = VK_NULL_HANDLE;
+    }
+
+    ~vhStateAnnotation()
+    {
+        if ( !cmdbuf ) return;
+        auto device = RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE( g_vulkanInstance );
+        g_vhRenderDoc->SetCommandAnnotation( device, cmdbuf, "vrhi.state", eRENDERDOC_Empty, 0, nullptr );
+    }
+};
+
 void vhCmdBackendState::BE_Dispatch( vhState& state, vhStateId stateId, vhBackendShader& computeShader, glm::uvec3 workGroupCount )
 {
     VRHI_PROFILE_FUNCTION();
@@ -2035,6 +2062,7 @@ void vhCmdBackendState::BE_Dispatch( vhState& state, vhStateId stateId, vhBacken
         state.dirty = 0;
 
         vhProfile( "BE_Dispatch_Execute", true );
+        vhStateAnnotation annotation( cmdlist, stateId );
         cmdlist->dispatch( workGroupCount.x, workGroupCount.y, workGroupCount.z );
         vhProfile( "BE_Dispatch_Execute", false );
     }
@@ -2112,6 +2140,7 @@ void vhCmdBackendState::BE_DispatchIndirect( vhState& state, vhStateId stateId, 
         state.dirty = 0;
 
         vhProfile( "BE_DispatchIndirect_Execute", true );
+        vhStateAnnotation annotation( cmdlist, stateId );
         cmdlist->dispatchIndirect( ( uint32_t ) byteOffset );
         vhProfile( "BE_DispatchIndirect_Execute", false );
     }
@@ -2209,6 +2238,7 @@ void vhCmdBackendState::BE_Submit( vhState& state, vhStateId stateId, vhBackendS
         state.dirty = 0;
 
         vhProfile( "BE_Submit_Execute", true );
+        vhStateAnnotation annotation( cmdlist, stateId );
         if ( flags & VRHI_DRAW_INDIRECT )
         {
             uint32_t offset = ( uint32_t ) state.indirectParams.byteOffset;
@@ -2303,6 +2333,7 @@ void vhCmdBackendState::BE_DispatchRays( vhState& state, vhStateId stateId, vhBa
         }
         state.dirty = 0;
         vhProfile( "BE_DispatchRays_Execute", true );
+        vhStateAnnotation annotation( cmdlist, stateId );
         cmdlist->dispatchRays( args );
         vhProfile( "BE_DispatchRays_Execute", false );
     }
@@ -2383,6 +2414,8 @@ void vhCmdBackendState::shutdown()
 
     m_emptySet = nullptr;
     m_emptyLayout = nullptr;
+    m_captureDevice = nullptr;
+    m_captureWindow = nullptr;
 
     backendTextures.clear();
     backendHeaps.clear();
@@ -2573,12 +2606,27 @@ void vhCmdBackendState::Handle_vhEndMarker( VIDL_vhEndMarker* cmd )
 void vhCmdBackendState::Handle_vhCaptureStart( VIDL_vhCaptureStart* cmd )
 {
     BE_CmdRAII cmdRAII( cmd );
-    if ( g_vhRenderDoc ) g_vhRenderDoc->StartFrameCapture( NULL, NULL );
+    if ( !g_vhRenderDoc || m_captureDevice || g_vhRenderDoc->IsFrameCapturing() ) return;
+
+    auto device = RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE( g_vulkanInstance );
+    auto window = g_vhInit.headless ? nullptr : g_vhInit.windowHandle;
+    g_vhRenderDoc->StartFrameCapture( device, window );
+    if ( !g_vhRenderDoc->IsFrameCapturing() ) return;
+
+    m_captureDevice = device;
+    m_captureWindow = window;
+    if ( !cmd->title.empty() && g_vhRenderDocVersion >= eRENDERDOC_API_Version_1_6_0 && g_vhRenderDoc->SetCaptureTitle )
+        g_vhRenderDoc->SetCaptureTitle( cmd->title.c_str() );
 }
 
 void vhCmdBackendState::Handle_vhCaptureEnd( VIDL_vhCaptureEnd* cmd )
 {
     BE_CmdRAII cmdRAII( cmd );
+
+    if ( !m_captureDevice ) return;
+    auto device = m_captureDevice;
+    m_captureDevice = nullptr;
+    if ( !g_vhRenderDoc->IsFrameCapturing() ) return;
 
     // Flush commands to GPU so they are submitted within the capture window.
     {
@@ -2586,7 +2634,23 @@ void vhCmdBackendState::Handle_vhCaptureEnd( VIDL_vhCaptureEnd* cmd )
         vhCmdListFlushAll_DeviceStateLocked();
     }
 
-    if ( g_vhRenderDoc ) g_vhRenderDoc->EndFrameCapture( NULL, NULL );
+    if ( cmd->discard && g_vhRenderDocVersion >= eRENDERDOC_API_Version_1_4_0 && g_vhRenderDoc->DiscardFrameCapture )
+    {
+        g_vhRenderDoc->DiscardFrameCapture( device, m_captureWindow );
+        return;
+    }
+
+    const uint32_t index = g_vhRenderDoc->GetNumCaptures();
+    if ( !g_vhRenderDoc->EndFrameCapture( device, m_captureWindow ) ) return;
+    if ( g_vhRenderDoc->GetNumCaptures() != index + 1 ) return;
+    if ( cmd->comments.empty() || g_vhRenderDocVersion < eRENDERDOC_API_Version_1_2_0 || !g_vhRenderDoc->SetCaptureFileComments ) return;
+
+    // An empty path would overwrite the most recent capture's comments.
+    uint32_t length = 0;
+    if ( !g_vhRenderDoc->GetCapture( index, nullptr, &length, nullptr ) || length <= 1 ) return;
+    std::string path( length, '\0' );
+    if ( g_vhRenderDoc->GetCapture( index, path.data(), nullptr, nullptr ) && path[0] )
+        g_vhRenderDoc->SetCaptureFileComments( path.c_str(), cmd->comments.c_str() );
 }
 
 void vhCmdBackendState::Handle_vhResetTexture( VIDL_vhResetTexture* cmd )
@@ -2707,6 +2771,18 @@ void vhCmdBackendState::Handle_vhCreateTexture( VIDL_vhCreateTexture* cmd )
         // Keep a placeholder entry so destroy and updates stay safe after a failed create.
         backendTextures[cmd->texture] = std::make_unique< vhBackendTexture >();
         return;
+    }
+
+    if ( g_vhRenderDocVersion >= eRENDERDOC_API_Version_1_7_0 && g_vhRenderDoc->SetObjectAnnotation )
+    {
+        VkImage image = ( VkImage ) texture->getNativeObject( nvrhi::ObjectTypes::VK_Image ).pointer;
+        if ( image )
+        {
+            RENDERDOC_AnnotationValue value = {};
+            value.uint32 = cmd->texture;
+            auto device = RENDERDOC_DEVICEPOINTER_FROM_VKINSTANCE( g_vulkanInstance );
+            g_vhRenderDoc->SetObjectAnnotation( device, image, "vrhi.texture", eRENDERDOC_UInt32, 0, &value );
+        }
     }
 
     // Calculate metadata for the texture.

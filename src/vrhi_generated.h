@@ -57,16 +57,25 @@ struct VIDL_vhCaptureStart
 {
     static constexpr uint64_t kMagic = 0x45A5468F;
     uint64_t MAGIC = kMagic;
+    const std::string title = "";
 
     VIDL_vhCaptureStart() = default;
+
+    VIDL_vhCaptureStart(const std::string& _title)
+        : title(_title) {}
 };
 
 struct VIDL_vhCaptureEnd
 {
     static constexpr uint64_t kMagic = 0x165DAA75;
     uint64_t MAGIC = kMagic;
+    const std::string comments = "";
+    bool discard = false;
 
     VIDL_vhCaptureEnd() = default;
+
+    VIDL_vhCaptureEnd(const std::string& _comments, bool _discard)
+        : comments(_comments), discard(_discard) {}
 };
 
 struct VIDL_vhResetTexture

@@ -27,6 +27,7 @@
 #endif // _WIN32
 #include "test.h"
 #include <vrhi_internal.h>
+#include <vrhi_backend.h>
 #include <vrhi.h>
 
 #ifdef __APPLE__
@@ -79,6 +80,291 @@ UTEST( RHI, LogCallback )
 
     vhShutdown( false );
     EXPECT_TRUE( logs.Contains( useMetal ? "Shutdown Metal RHI" : "Shutdown Vulkan RHI" ) );
+}
+
+UTEST( RHI, RenderDocCapture )
+{
+    TestEnsureShutdown();
+    vhEnableRenderDoc( nullptr );
+    EXPECT_EQ( g_vhRenderDoc, nullptr );
+    EXPECT_EQ( g_vhRenderDocVersion, 0 );
+
+    static RENDERDOC_API_1_7_0 s_api;
+    static std::string s_calls;
+    static int s_minor;
+    static int s_offered;
+    static bool s_capturing;
+    static uint32_t s_count;
+    static uint32_t s_files;
+    static const char* s_path;
+    s_api.GetAPIVersion = []( int* major, int* minor, int* patch )
+    {
+        s_calls += "version ";
+        *major = 1;
+        *minor = s_minor;
+        *patch = s_minor == 1 ? 2 : 0;
+    };
+    s_api.IsFrameCapturing = []() -> uint32_t { return s_capturing; };
+    s_api.StartFrameCapture = []( void* device, void* window )
+    {
+        s_calls += device == &s_api && !window ? "start " : "wrong device ";
+        s_capturing = true;
+    };
+    s_api.SetCaptureTitle = []( const char* title ) { s_calls += title; };
+    s_api.GetNumCaptures = []() { s_calls += "count "; return s_count; };
+    s_api.EndFrameCapture = []( void* device, void* window ) -> uint32_t
+    {
+        s_calls += device == &s_api && !window ? "end " : "wrong device ";
+        s_capturing = false;
+        s_count++;
+        return 1;
+    };
+    s_api.DiscardFrameCapture = []( void*, void* ) -> uint32_t
+    {
+        s_calls += "discard ";
+        s_capturing = false;
+        return 1;
+    };
+    s_api.GetCapture = []( uint32_t index, char* path, uint32_t* length, uint64_t* ) -> uint32_t
+    {
+        if ( index + 1 != s_count ) return 0;
+        if ( length ) *length = sizeof( "test.rdc" );
+        if ( path ) memcpy( path, "test.rdc", sizeof( "test.rdc" ) );
+        return 1;
+    };
+    s_api.SetCaptureFileComments = []( const char* path, const char* comments )
+    {
+        s_calls += path;
+        s_calls += comments;
+    };
+    auto getAPI = []( RENDERDOC_Version version, void** table )
+    {
+        s_calls += version == eRENDERDOC_API_Version_1_7_0 ? "1.7 " : "1.1.2 ";
+        if ( version > 10000 + s_offered * 100 + 2 ) return 0;
+        *table = &s_api;
+        return 1;
+    };
+
+    // A window left over from an earlier windowed test must not reach the capture call.
+    void* windowHandle = g_vhInit.windowHandle;
+    g_vhInit.windowHandle = nullptr;
+
+    void* device = &s_api;
+    g_vulkanInstance = ( VkInstance ) &device;
+    g_vhCmdArena.Init();
+    auto capture = []( bool discard = false )
+    {
+        g_vhCmdBackendState.Handle_vhCaptureStart( vhCmdAlloc< VIDL_vhCaptureStart >( "title " ) );
+        g_vhCmdBackendState.Handle_vhCaptureEnd( vhCmdAlloc< VIDL_vhCaptureEnd >( " comments", discard ) );
+        g_vhCmdBackendState.Handle_vhCaptureEnd( vhCmdAlloc< VIDL_vhCaptureEnd >() );
+    };
+    for ( int minor : { 0, 1, 2, 4, 6, 7 } )
+    {
+        g_vhRenderDoc = nullptr;
+        g_vhRenderDocVersion = 0;
+        s_minor = minor;
+        s_offered = minor;
+        s_calls.clear();
+        vhEnableRenderDoc( getAPI );
+        if ( !minor )
+        {
+            EXPECT_EQ( g_vhRenderDoc, nullptr );
+            EXPECT_STREQ( s_calls.c_str(), "1.7 1.1.2 " );
+            continue;
+        }
+        vhEnableRenderDoc( getAPI );
+        EXPECT_STREQ( s_calls.c_str(), minor == 7 ? "1.7 version " : "1.7 1.1.2 version " );
+        const std::string start = minor >= 6 ? "start title " : "start ";
+        const std::string end = minor >= 2 ? "count end count test.rdc comments" : "count end count ";
+        s_calls.clear();
+        capture();
+        EXPECT_EQ( s_calls, start + end );
+        s_calls.clear();
+        capture( true );
+        EXPECT_EQ( s_calls, start + ( minor >= 4 ? "discard " : end ) );
+    }
+
+    s_calls.clear();
+    s_capturing = true;
+    capture();
+    EXPECT_TRUE( s_calls.empty() );
+    s_capturing = false;
+    s_api.StartFrameCapture = []( void*, void* ) { s_calls += "start "; };
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "start " );
+
+    s_api.StartFrameCapture = []( void*, void* ) { s_capturing = true; };
+    s_api.EndFrameCapture = []( void*, void* ) -> uint32_t { s_capturing = false; s_count++; return 0; };
+    s_calls.clear();
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "title count " );
+
+    // Someone else ended the capture: VRHI must not end or discard it again.
+    g_vhCmdBackendState.Handle_vhCaptureStart( vhCmdAlloc< VIDL_vhCaptureStart >( "title " ) );
+    s_capturing = false;
+    s_calls.clear();
+    g_vhCmdBackendState.Handle_vhCaptureEnd( vhCmdAlloc< VIDL_vhCaptureEnd >( " comments", true ) );
+    EXPECT_TRUE( s_calls.empty() );
+
+    // Comments need exactly one new file and a valid path for it.
+    s_files = 1;
+    s_path = "test.rdc";
+    s_api.EndFrameCapture = []( void* device, void* window ) -> uint32_t
+    {
+        s_calls += device == &s_api && !window ? "end " : "wrong device ";
+        s_capturing = false;
+        s_count += s_files;
+        return 1;
+    };
+    s_api.GetCapture = []( uint32_t index, char* path, uint32_t* length, uint64_t* ) -> uint32_t
+    {
+        if ( index + 1 != s_count ) return 0;
+        if ( length ) *length = ( uint32_t ) strlen( s_path ) + 1;
+        if ( path ) memcpy( path, s_path, strlen( s_path ) + 1 );
+        return 1;
+    };
+    for ( uint32_t files : { 0u, 2u } )
+    {
+        s_files = files;
+        s_calls.clear();
+        capture();
+        EXPECT_STREQ( s_calls.c_str(), "title count end count " );
+    }
+
+    s_files = 1;
+    s_path = "";
+    s_calls.clear();
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "title count end count " );
+
+    s_path = "t\xc3\xabst.rdc";
+    s_calls.clear();
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "title count end count t\xc3\xabst.rdc comments" );
+
+    // A lookup that reports a length but an empty path must not redirect comments to the newest file.
+    s_api.GetCapture = []( uint32_t, char* path, uint32_t* length, uint64_t* ) -> uint32_t
+    {
+        if ( length ) *length = 2;
+        if ( path ) path[0] = 0;
+        return 1;
+    };
+    s_calls.clear();
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "title count end count " );
+
+    s_api.GetCapture = []( uint32_t, char*, uint32_t*, uint64_t* ) -> uint32_t { return 0; };
+    s_calls.clear();
+    capture();
+    EXPECT_STREQ( s_calls.c_str(), "title count end count " );
+
+    // A table that reports an older API than it hands out is not usable.
+    g_vhRenderDoc = nullptr;
+    g_vhRenderDocVersion = 0;
+    s_minor = 0;
+    s_offered = 7;
+    s_calls.clear();
+    vhEnableRenderDoc( getAPI );
+    EXPECT_EQ( g_vhRenderDoc, nullptr );
+    EXPECT_EQ( g_vhRenderDocVersion, 0 );
+    EXPECT_STREQ( s_calls.c_str(), "1.7 version " );
+
+    g_vhCmdArena.Shutdown();
+    g_vulkanInstance = VK_NULL_HANDLE;
+    g_vhRenderDoc = nullptr;
+    g_vhRenderDocVersion = 0;
+    g_vhInit.windowHandle = windowHandle;
+}
+
+UTEST( RHI, RenderDocAnnotations )
+{
+    if ( g_vhInit.nullMode || g_vhInit.useMetal ) { UTEST_SKIP( "Annotations require a Vulkan device" ); }
+    TestEnsureShutdown();
+    vhInit( g_testInitQuiet );
+    g_testInit = true;
+    ASSERT_NE( g_vhDevice.Get(), nullptr );
+
+    const char* csSource = R"(
+        [[vk::image_format("r8")]] RWTexture2D<float> g_Out : register(u0, VRHI_STAGE_SPACE);
+        [numthreads(8, 8, 1)]
+        void main(uint3 id : SV_DispatchThreadID) { g_Out[id.xy] = float(id.x) / 255.0; }
+    )";
+    std::vector< uint32_t > spirv;
+    std::string error;
+    bool compiled = vhCompileShader( "CS_Annotate", csSource, VRHI_SHADER_STAGE_COMPUTE | VRHI_SHADER_SM_6_0, spirv, "main", {}, {}, &error );
+    if ( !compiled ) UTEST_PRINTF( "%s\n", error.c_str() );
+    ASSERT_TRUE( compiled );
+    vhShader cs = vhAllocShader();
+    vhCreateShader( cs, "CS_Annotate", VRHI_SHADER_STAGE_COMPUTE, spirv, "main" );
+
+    // A fake 1.7.0 table records every annotation call in order.
+    static RENDERDOC_API_1_7_0 s_api;
+    static std::vector< std::string > s_events;
+    s_events.clear();
+    s_api.IsFrameCapturing = []() -> uint32_t { return 0; };
+    s_api.SetCommandAnnotation = []( void* device, void* cmdbuf, const char* key, RENDERDOC_AnnotationType type, uint32_t width, const RENDERDOC_AnnotationValue* value ) -> uint32_t
+    {
+        if ( type == eRENDERDOC_Empty )
+        {
+            s_events.push_back( std::string( "clear " ) + key );
+            return 0;
+        }
+        const bool valid = device && cmdbuf && type == eRENDERDOC_UInt64 && width == 0;
+        s_events.push_back( std::string( "state " ) + key + " " + std::to_string( value->uint64 ) + ( valid ? "" : " bad" ) );
+        return 0;
+    };
+    s_api.SetObjectAnnotation = []( void* device, void* object, const char* key, RENDERDOC_AnnotationType type, uint32_t width, const RENDERDOC_AnnotationValue* value ) -> uint32_t
+    {
+        const bool valid = device && object && type == eRENDERDOC_UInt32 && width == 0;
+        s_events.push_back( std::string( "texture " ) + key + " " + std::to_string( value->uint32 ) + ( valid ? "" : " bad" ) );
+        return 0;
+    };
+    g_vhRenderDoc = &s_api;
+    g_vhRenderDocVersion = eRENDERDOC_API_Version_1_7_0;
+
+    vhTexture tex = vhAllocTexture();
+    vhCreateTexture2D( tex, "Annotated", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_COMPUTE_WRITE );
+
+    vhState state;
+    vhState::TextureBinding tb;
+    tb.name = "g_Out";
+    tb.texture = tex;
+    tb.dimensionOverride = nvrhi::TextureDimension::Texture2D;
+    tb.formatOverride = nvrhi::Format::R8_UNORM;
+    tb.computeUAV = true;
+    state.SetTexture( 0, tb );
+    state.SetProgram( vhCreateComputeProgram( cs ) );
+    const vhStateId sid = 0x1234567890ABCDEFull;
+    vhSetState( sid, state );
+    vhDispatch( sid, { 1, 1, 1 } );
+
+    // An unrelated copy after the dispatch must not inherit the tag.
+    vhMem* upload = vhAllocMem( 64 );
+    memset( upload->data(), 0, upload->size() );
+    vhUpdateTexture( tex, 0, 0, 1, 1, upload );
+    vhFlush( true );
+
+    EXPECT_EQ( s_events.size(), ( size_t ) 3 );
+    if ( s_events.size() == 3 )
+    {
+        EXPECT_EQ( s_events[0], "texture vrhi.texture " + std::to_string( tex ) );
+        EXPECT_EQ( s_events[1], "state vrhi.state " + std::to_string( sid ) );
+        EXPECT_EQ( s_events[2], "clear vrhi.state" );
+    }
+
+    // Older RenderDoc versions get no annotations.
+    g_vhRenderDocVersion = eRENDERDOC_API_Version_1_6_0;
+    vhTexture unannotated = vhAllocTexture();
+    vhCreateTexture2D( unannotated, "Unannotated", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_COMPUTE_WRITE );
+    vhDispatch( sid, { 1, 1, 1 } );
+    vhFlush( true );
+    EXPECT_EQ( s_events.size(), ( size_t ) 3 );
+
+    g_vhRenderDoc = nullptr;
+    g_vhRenderDocVersion = 0;
+    vhDestroyTexture( unannotated );
+    vhDestroyTexture( tex );
+    vhDestroyShader( cs );
 }
 
 UTEST( RHI, RayTracingControl )

@@ -449,7 +449,7 @@ else()
 endif()
 
 if(UNIX AND NOT APPLE)
-    target_link_libraries(vrhi PUBLIC X11 Xi Xext Xrandr)
+    target_link_libraries(vrhi PUBLIC X11 Xi Xext Xrandr ${CMAKE_DL_LIBS})
 endif()
 
 if(APPLE)

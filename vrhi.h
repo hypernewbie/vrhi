@@ -1037,15 +1037,15 @@ void vhBeginMarker( const std::string& name );
 // VIDL_GENERATE
 void vhEndMarker();
 
-// Begins a frame capture for GPU debugging tools.
-// If g_vhInit.markers is false, this call is ignored.
+// Begins a RenderDoc capture with an optional viewer `title`.
+// Ignored unless g_vhInit.renderdoc is set and RenderDoc is injected.
 // VIDL_GENERATE
-void vhCaptureStart();
+void vhCaptureStart( const std::string& title = "" );
 
-// Ends the frame capture.
-// If g_vhInit.markers is false, this call is ignored.
+// Ends the capture VRHI started; `comments` are written to the file it produced.
+// `discard` drops the capture instead. Older RenderDoc versions save it anyway.
 // VIDL_GENERATE
-void vhCaptureEnd();
+void vhCaptureEnd( const std::string& comments = "", bool discard = false );
 
 // Helper to allocate memory for data upload or download.
 // The caller is responsible for allocating data to feed into vh* API functions, but not responsible for freeing it.

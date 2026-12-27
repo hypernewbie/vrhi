@@ -222,7 +222,9 @@ extern bool g_vhMemoryBudgetEnabled;
 extern bool g_vhNullMode;
 
 #include <renderdoc_app.h>
-extern RENDERDOC_API_1_1_2* g_vhRenderDoc;
+extern RENDERDOC_API_1_7_0* g_vhRenderDoc;
+extern int g_vhRenderDocVersion;
+void vhEnableRenderDoc( pRENDERDOC_GetAPI getAPI );
 
 // Command Queue
 extern moodycamel::BlockingConcurrentQueue< void* > g_vhCmds;

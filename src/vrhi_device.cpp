@@ -31,6 +31,10 @@
 #include <komihash/komihash.h>
 #include <memory>
 
+#ifdef __linux__
+#include <dlfcn.h>
+#endif
+
 #ifdef __APPLE__
 #include <vulkan/vulkan_metal.h>
 extern "C" void* vhGetMetalLayerFromNSView( void* viewPtr );
@@ -145,40 +149,42 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vhVKDebugCallback(
     return VK_FALSE;
 }
 
-RENDERDOC_API_1_1_2* g_vhRenderDoc = nullptr;
+RENDERDOC_API_1_7_0* g_vhRenderDoc = nullptr;
+int g_vhRenderDocVersion = 0;
 
-void vhEnableRenderDoc()
+static pRENDERDOC_GetAPI vhGetRenderDocAPI()
 {
-    if ( g_vhRenderDoc ) return;
-
 #ifdef _WIN32
     HMODULE mod = GetModuleHandleA( "renderdoc.dll" );
+    return mod ? ( pRENDERDOC_GetAPI ) GetProcAddress( mod, "RENDERDOC_GetAPI" ) : nullptr;
+#elif defined( __linux__ )
+    return ( pRENDERDOC_GetAPI ) dlsym( RTLD_DEFAULT, "RENDERDOC_GetAPI" );
+#else
+    return nullptr;
+#endif
+}
 
-    if ( !mod )
-    {
-        VRHI_LOG( "    No renderdoc.dll module. This is OK.\n" );
-        return;
-    }
+void vhEnableRenderDoc( pRENDERDOC_GetAPI getAPI )
+{
+    if ( !getAPI || g_vhRenderDoc ) return;
 
-    pRENDERDOC_GetAPI RENDERDOC_GetAPI = ( pRENDERDOC_GetAPI ) GetProcAddress( mod, "RENDERDOC_GetAPI" );
-    if ( !RENDERDOC_GetAPI )
-    {
-        VRHI_LOG( "    Failed to get RENDERDOC_GetAPI address.\n" );
-        return;
-    }
-
-    int ret = RENDERDOC_GetAPI( eRENDERDOC_API_Version_1_1_2, ( void** ) &g_vhRenderDoc );
-    if ( ret != 1 )
+    void* table = nullptr;
+    if ( getAPI( eRENDERDOC_API_Version_1_7_0, &table ) != 1 && getAPI( eRENDERDOC_API_Version_1_1_2, &table ) != 1 )
     {
         VRHI_LOG( "    Failed to initialise RenderDoc API.\n" );
         return;
     }
-    VRHI_LOG( "    RenderDoc API loaded successfully.\n" );
-    g_vhRenderDoc->SetCaptureOptionU32( eRENDERDOC_Option_APIValidation, 1 );
-    g_vhRenderDoc->SetCaptureOptionU32( eRENDERDOC_Option_CaptureAllCmdLists, 1 );
-#else
-    VRHI_LOG( "RenderDoc support implementation missing for this platform.\n" );
-#endif
+
+    auto* api = ( RENDERDOC_API_1_7_0* ) table;
+    if ( !api || !api->GetAPIVersion ) return;
+
+    int major, minor, patch;
+    api->GetAPIVersion( &major, &minor, &patch );
+    VRHI_LOG( "    RenderDoc API %d.%d.%d\n", major, minor, patch );
+    const int version = major * 10000 + minor * 100 + patch;
+    if ( version < eRENDERDOC_API_Version_1_1_2 ) return;
+    g_vhRenderDocVersion = version;
+    g_vhRenderDoc = api;
 }
 
 // -------------------------------------------------------- RHI Device --------------------------------------------------------
@@ -280,12 +286,6 @@ void vhInit( bool quiet )
 
     VkSurfaceKHR primarySurface = VK_NULL_HANDLE;
 
-    if ( g_vhInit.renderdoc && !g_vhInit.useMetal )
-    {
-        if ( !quiet ) VRHI_LOG( "    Enabling RenderDoc support...\n" );
-        vhEnableRenderDoc();
-    }
-
     std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
     if ( g_vhDevice )
     {
@@ -299,6 +299,7 @@ void vhInit( bool quiet )
     bool originalDebugBlockWaitForBackend = g_vhInit.debugBlockWaitForBackend;
     g_vhInit.debugBlockWaitForBackend = false;
 
+    bool requestDebugUtils = g_vhInit.renderdoc;
     g_vhNullMode = g_vhInit.nullMode;
     if ( g_vhNullMode )
     {
@@ -380,6 +381,13 @@ void vhInit( bool quiet )
 
     // Create VkInstance (via vk-bootstrap)
     {
+        auto getAPI = g_vhInit.renderdoc ? vhGetRenderDocAPI() : nullptr;
+        vhEnableRenderDoc( getAPI );
+#ifdef __linux__
+        // The injected RenderDoc layer already requests VK_EXT_debug_utils, so a second request is a duplicate.
+        if ( getAPI ) requestDebugUtils = false;
+#endif
+
         if ( !quiet ) VRHI_LOG( "    Creating VK Instance (via vk-bootstrap)\n" );
         vkb::InstanceBuilder instBuilder;
         instBuilder.set_app_name( g_vhInit.appName.c_str() )
@@ -388,7 +396,7 @@ void vhInit( bool quiet )
             .set_headless( g_vhInit.headless )
             .request_validation_layers( g_vhInit.debug )
             .set_debug_callback( vhVKDebugCallback );
-        if ( g_vhInit.renderdoc ) instBuilder.enable_extension( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
+        if ( requestDebugUtils ) instBuilder.enable_extension( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
 
         instBuilder.enable_extension( VK_KHR_SURFACE_EXTENSION_NAME );
         if ( !g_vhInit.headless )
@@ -415,7 +423,8 @@ void vhInit( bool quiet )
         g_vulkanDebugMessenger = vkbInst.debug_messenger;
 
 #ifdef _WIN32
-        if ( g_vhInit.renderdoc && GetModuleHandleA( "renderdoc.dll" ) ) vhEnableRenderDoc();
+        // The layer loads renderdoc.dll while the instance is created, so look again if it was absent.
+        if ( g_vhInit.renderdoc && !getAPI ) vhEnableRenderDoc( vhGetRenderDocAPI() );
 #endif
 
         // Initialise vulkan.hpp dynamic dispatcher with instance functions
@@ -1069,6 +1078,8 @@ void vhShutdown( bool quiet )
     g_vhCmdThread.join();
     g_vhCmdThreadReady = false;
     vhBackendShutdown();
+    g_vhRenderDoc = nullptr;
+    g_vhRenderDocVersion = 0;
     vhCmdListFlushAll();
     {
         // Release persistent command list handles now that no more recording can happen.
@@ -1514,17 +1525,17 @@ void vhEndMarker()
     vhCmdEnqueue( cmd );
 }
 
-void vhCaptureStart()
+void vhCaptureStart( const std::string& title )
 {
-    if ( !g_vhInit.renderdoc ) return;
-    VIDL_vhCaptureStart* cmd = vhCmdAlloc<VIDL_vhCaptureStart>();
+    if ( !g_vhRenderDoc ) return;
+    VIDL_vhCaptureStart* cmd = vhCmdAlloc<VIDL_vhCaptureStart>( title );
     vhCmdEnqueue( cmd );
 }
 
-void vhCaptureEnd()
+void vhCaptureEnd( const std::string& comments, bool discard )
 {
-    if ( !g_vhInit.renderdoc ) return;
-    VIDL_vhCaptureEnd* cmd = vhCmdAlloc<VIDL_vhCaptureEnd>();
+    if ( !g_vhRenderDoc ) return;
+    VIDL_vhCaptureEnd* cmd = vhCmdAlloc<VIDL_vhCaptureEnd>( comments, discard );
     vhCmdEnqueue( cmd );
 }
 
