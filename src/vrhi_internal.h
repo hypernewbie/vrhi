@@ -259,7 +259,6 @@ nvrhi::BufferHandle vhBackendQueryBufferHandle( vhBuffer buffer );
 void vhBackendQueryShaderInfo( vhShader shader, glm::uvec3* outGroupSize, std::vector< vhShaderReflectionResource >* outResources, std::vector< vhPushConstantRange >* outPushConstants, std::vector< vhSpecConstant >* outSpecConstants );
 nvrhi::ShaderHandle vhBackendQueryShaderHandle( vhShader shader );
 bool vhBackendQueryState( vhStateId id, vhState& outState );
-float vhBackendQueryTimer( vhTimerID timerID );
 bool vhBackendQueryReadback( vhReadbackID id, vhMem& outData );
 nvrhi::rt::AccelStructHandle vhBackendQueryAccelStructHandle( vhAccelStruct as );
 nvrhi::DescriptorTableHandle vhBackendQueryDescriptorTableHandle( vhDescriptorTable table );
@@ -609,6 +608,22 @@ glm::u64vec2 vhGetTextureMemoryRequirements( vhTexture texture );
 glm::u64vec2 vhHeapAlloc( vhHeap heap, uint64_t size, uint64_t alignment );
 void vhHeapFree( vhHeap heap, uint64_t offset );
 glm::u64vec2 vhAllocBindTextureMemory( vhTexture texture, vhHeap heap );
+
+// Timer scopes on the graphics list. Protected by g_nvRHIStateMutex.
+struct vhTimerQuery;
+struct vhTimerScope
+{
+    vhTimerQuery* query;
+    uint32_t index;
+    bool ended = false;
+};
+extern std::vector< vhTimerScope > g_vhTimerScopes;
+// Begin and end return true if native profiling cleared the command list state.
+bool vhBeginTimerQuery_DeviceStateLocked( vhTimerID timerID, bool pipelineStatistics );
+bool vhEndTimerQuery_DeviceStateLocked( vhTimerID timerID );
+void vhResumeTimers_DeviceStateLocked( nvrhi::ICommandList* cmdlist );
+void vhSuspendTimers_DeviceStateLocked( nvrhi::ICommandList* cmdlist );
+void vhSubmitTimers_DeviceStateLocked( uint64_t instance );
 
 // Command Lists
 extern nvrhi::CommandListHandle g_vhCmdLists[( uint64_t ) nvrhi::CommandQueue::Count];

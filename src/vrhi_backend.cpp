@@ -2176,7 +2176,6 @@ void vhCmdBackendState::init()
     backendBuffers.reserve( 256 );
     backendShaders.reserve( 128 );
     backendStates.reserve( 32 );
-    backendTimerQueries.reserve( 16 );
     backendReadbacks.reserve( 16 );
     backendHeaps.reserve( 8 );
 
@@ -2252,7 +2251,6 @@ void vhCmdBackendState::shutdown()
     backendBuffers.clear();
     backendShaders.clear();
     for ( auto& entry : m_uniformPackingSchemas ) entry.second.plans.clear();
-    backendTimerQueries.clear();
     // Drain every staging reference before the device goes away. Callers must stop polling first.
     backendReadbacks.clear();
 
@@ -2343,74 +2341,15 @@ void vhCmdBackendState::Handle_vhResizeCleanup( VIDL_vhResizeCleanup* cmd )
 void vhCmdBackendState::Handle_vhBeginTimerQuery( VIDL_vhBeginTimerQuery* cmd )
 {
     BE_CmdRAII cmdRAII( cmd );
-
-    // Auto-create timer query if it doesn't exist
-    auto it = backendTimerQueries.find( cmd->timerID );
-    if ( it == backendTimerQueries.end() )
-    {
-        std::unique_ptr< vhBackendTimerQuery > timerQuery = std::make_unique< vhBackendTimerQuery >();
-        timerQuery->initialised = true;
-
-        // Create ring buffer of NVRHI timer query handles
-        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
-        for ( int i = 0; i < VRHI_MAX_FRAMES_INFLIGHT; ++i )
-        {
-            timerQuery->handles[i] = g_vhDevice->createTimerQuery();
-            if ( !timerQuery->handles[i] )
-            {
-                VRHI_ERR( "vhBeginTimerQuery(): Failed to create timer query handle for ID %llu\n", cmd->timerID );
-                return;
-            }
-        }
-
-        it = backendTimerQueries.emplace( cmd->timerID, std::move( timerQuery ) ).first;
-    }
-
-    auto& timerQuery = *it->second;
-    int currentIdx = timerQuery.currentFrameIndex;
-
-    // Begin timing on current frame's query handle
-    {
-        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
-        auto cmdList = vhCmdListGet_DeviceStateLocked( nvrhi::CommandQueue::Graphics );
-        cmdList->beginTimerQuery( timerQuery.handles[currentIdx] );
-    }
+    std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+    if ( vhBeginTimerQuery_DeviceStateLocked( cmd->timerID, cmd->pipelineStatistics ) ) BE_InvalidateGfxCache();
 }
 
 void vhCmdBackendState::Handle_vhEndTimerQuery( VIDL_vhEndTimerQuery* cmd )
 {
     BE_CmdRAII cmdRAII( cmd );
-
-    auto it = backendTimerQueries.find( cmd->timerID );
-    if ( it == backendTimerQueries.end() )
-    {
-        VRHI_ERR( "vhEndTimerQuery(): Timer ID %llu not found. Must call vhBeginTimerQuery first.\n", cmd->timerID );
-        return;
-    }
-
-    auto& timerQuery = *it->second;
-    int currentIdx = timerQuery.currentFrameIndex;
-
-    // End timing on current frame's query handle
-    {
-        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
-        auto cmdList = vhCmdListGet_DeviceStateLocked( nvrhi::CommandQueue::Graphics );
-        cmdList->endTimerQuery( timerQuery.handles[currentIdx] );
-    }
-
-    // Read result from PREVIOUS frame (ring buffer offset)
-    int readIdx = ( currentIdx + VRHI_MAX_FRAMES_INFLIGHT - 1 ) % VRHI_MAX_FRAMES_INFLIGHT;
-    {
-        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
-        float timeSeconds = g_vhDevice->getTimerQueryTime( timerQuery.handles[readIdx] );
-        if ( timeSeconds > 0.0f )
-        {
-            timerQuery.lastQueryTime = timeSeconds;
-        }
-    }
-
-    // Advance ring buffer index for next frame
-    timerQuery.currentFrameIndex = ( currentIdx + 1 ) % VRHI_MAX_FRAMES_INFLIGHT;
+    std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+    if ( vhEndTimerQuery_DeviceStateLocked( cmd->timerID ) ) BE_InvalidateGfxCache();
 }
 
 void vhCmdBackendState::Handle_vhBeginMarker( VIDL_vhBeginMarker* cmd )
@@ -2464,6 +2403,7 @@ void vhCmdBackendState::Handle_vhCaptureEnd( VIDL_vhCaptureEnd* cmd )
     {
         std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
         vhCmdListFlushAll_DeviceStateLocked();
+        if ( !g_vhTimerScopes.empty() ) BE_InvalidateGfxCache();
     }
 
     if ( cmd->discard && g_vhRenderDocVersion >= eRENDERDOC_API_Version_1_4_0 && g_vhRenderDoc->DiscardFrameCapture )
@@ -4797,6 +4737,7 @@ void vhCmdBackendState::Handle_vhFlushInternal( VIDL_vhFlushInternal* cmd )
     
         // Submit pending command lists.
         vhCmdListFlushAll_DeviceStateLocked();
+        if ( !g_vhTimerScopes.empty() ) BE_InvalidateGfxCache();
 
         // Abandoned tickets release their staging resource here, not per draw.
         BE_ReapAbandonedReadbacks_DeviceStateLocked();
@@ -5388,19 +5329,6 @@ bool vhCmdBackendState::QueryState( vhStateId id, vhState& outState )
     return true;
 }
 
-float vhCmdBackendState::QueryTimer( vhTimerID timerID )
-{
-    std::lock_guard< std::mutex > lock( backendMutex );
-
-    auto it = backendTimerQueries.find( timerID );
-    if ( it == backendTimerQueries.end() || !it->second->initialised )
-    {
-        return 0.0f;
-    }
-
-    return it->second->lastQueryTime;
-}
-
 glm::u64vec2 vhCmdBackendState::QueryTextureMemoryRequirements( vhTexture texture )
 {
     std::lock_guard< std::mutex > lock( backendMutex );
@@ -5473,7 +5401,6 @@ vhResourceBreakdown vhCmdBackendState::QueryStatsBreakdown()
     out.rtPipelineCount      = ( uint32_t ) backendRTPipelines.size();
     out.shaderTableCount     = ( uint32_t ) backendShaderTables.size();
     out.descriptorTableCount = ( uint32_t ) backendDescriptorTables.size();
-    out.timerQueryCount      = ( uint32_t ) backendTimerQueries.size();
     out.heapCount            = ( uint32_t ) backendHeaps.size();
 
     for ( const auto& texPair : backendTextures )
@@ -5718,11 +5645,6 @@ nvrhi::ShaderHandle vhBackendQueryShaderHandle( vhShader shader )
 bool vhBackendQueryState( vhStateId id, vhState& outState )
 {
     return g_vhCmdBackendState.QueryState( id, outState );
-}
-
-float vhBackendQueryTimer( vhTimerID timerID )
-{
-    return g_vhCmdBackendState.QueryTimer( timerID );
 }
 
 bool vhBackendQueryReadback( vhReadbackID id, vhMem& outData )

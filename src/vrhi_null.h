@@ -182,7 +182,6 @@ public:
 };
 
 class vhNullEventQuery : public vhNullResource< nvrhi::IEventQuery > {};
-class vhNullTimerQuery : public vhNullResource< nvrhi::ITimerQuery > {};
 
 class vhNullOpacityMicromap : public vhNullResource< nvrhi::rt::IOpacityMicromap >
 {
@@ -339,7 +338,7 @@ public:
     bool pollEventQuery( nvrhi::IEventQuery* ) override { return true; }
     void waitEventQuery( nvrhi::IEventQuery* ) override {}
     void resetEventQuery( nvrhi::IEventQuery* ) override {}
-    nvrhi::TimerQueryHandle createTimerQuery() override { return nvrhi::TimerQueryHandle::Create( new vhNullTimerQuery() ); }
+    nvrhi::TimerQueryHandle createTimerQuery() override { return nullptr; }
     bool pollTimerQuery( nvrhi::ITimerQuery* ) override { return true; }
     float getTimerQueryTime( nvrhi::ITimerQuery* ) override { return 0.0f; }
     void resetTimerQuery( nvrhi::ITimerQuery* ) override {}

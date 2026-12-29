@@ -197,6 +197,8 @@ nvrhi::CommandListHandle vhCmdListGet_DeviceStateLocked( nvrhi::CommandQueue typ
     {
         g_vhCmdLists[typeIdx]->open();
         g_vhCmdListOpen[typeIdx] = true;
+        if ( type == nvrhi::CommandQueue::Graphics && !g_vhTimerScopes.empty() )
+            vhResumeTimers_DeviceStateLocked( g_vhCmdLists[typeIdx] );
     }
     return g_vhCmdLists[typeIdx];
 }
@@ -219,11 +221,14 @@ uint64_t vhCmdListFlush_SingleQueueInternal_DeviceStateLocked( nvrhi::CommandQue
 
     if ( g_vhCmdLists[typeIdx] && g_vhCmdListOpen[typeIdx] )
     {
+        const bool timers = type == nvrhi::CommandQueue::Graphics && !g_vhTimerScopes.empty();
+        if ( timers ) vhSuspendTimers_DeviceStateLocked( g_vhCmdLists[typeIdx] );
         g_vhCmdLists[typeIdx]->close();
 
         // Handle is intentionally retained; the next vhCmdListGet() will re-open it.
         instance = g_vhDevice->executeCommandList( g_vhCmdLists[typeIdx], type );
         g_vhCmdListOpen[typeIdx] = false;
+        if ( timers ) vhSubmitTimers_DeviceStateLocked( instance );
         if ( g_vhMetalDevice && type == nvrhi::CommandQueue::Graphics && instance != 0 )
         {
             g_vhMetalPendingPins.clear();

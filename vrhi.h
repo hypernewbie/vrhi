@@ -930,6 +930,7 @@ struct vhDeviceInfo
     bool presentWait = false;
     bool samplerMipLodBias = false;   // non-zero VRHI_SAMPLER_MIPBIAS is accepted by vhGetSamplerHandle
     bool drawIndirectCount = false;  // Indexed indirect draws can read a draw count from a buffer.
+    bool pipelineStatistics = false; // Pipeline statistics queries.
     bool samplerFilterMinmax = false; // Min/max reduction enabled. Check the view format with vhIsSamplerMinMaxSupported.
 
     nvrhi::ShaderType subgroupStages = nvrhi::ShaderType::None;   // Compute, Vertex, Pixel
@@ -1044,19 +1045,35 @@ glm::uvec2 vhGetSwapchainSize( vhSwapchainID swapchain );
 // This is distinct from the initial resolution and reflects the actual swapchain dimensions.
 glm::uvec2 vhGetWindowSize();
 
-// Begin GPU timing measurement for the given timer ID.
-// If the timer ID has not been seen before, it will be automatically created.
+// Measure GPU work between begin and end. Reuse a fixed set of IDs. Different IDs can nest.
+// Request counters only for passes you want to inspect. If counters are unavailable or another
+// scope is collecting them, this timer measures time only. Across internal submissions, the
+// timer sums the GPU intervals and excludes gaps between submissions.
 // VIDL_GENERATE
-void vhBeginTimerQuery( vhTimerID timerID );
+void vhBeginTimerQuery( vhTimerID timerID, bool pipelineStatistics = false );
 
 // End GPU timing measurement for the given timer ID.
 // VIDL_GENERATE
 void vhEndTimerQuery( vhTimerID timerID );
 
-// Get the GPU time in seconds for the given timer ID.
-// Returns 0.0f if the query results are not yet available or if the timer ID is invalid.
-// Note: Due to GPU/CPU latency, you should read results from N frames ago (ring buffer of VRHI_MAX_FRAMES_INFLIGHT).
+// Cached GPU time in seconds. Updated when the ID is reused or read with vhGetGPUStats.
+// Returns 0.0f before the first result. Does not consume samples.
 float vhGetTimerQueryTime( vhTimerID timerID );
+
+struct vhGPUStats
+{
+    float time = 0.0f; // GPU seconds for this interval.
+    bool hasPipelineStatistics = false; // If false, the counters below are unavailable.
+    uint64_t inputPrimitives = 0;
+    uint64_t vertexInvocations = 0;
+    uint64_t fragmentInvocations = 0; // Shader invocations, not a pixel count.
+    uint64_t computeInvocations = 0;
+};
+
+// Consume the oldest retained sample for this timer without waiting for the GPU. Time and
+// counters always describe the same interval. False leaves outStats untouched.
+// Poll regularly: the bounded history replaces old results and skips new samples if all slots are busy.
+bool vhGetGPUStats( vhTimerID timerID, vhGPUStats& outStats );
 
 // Begins a debug marker region for GPU capture tools (RenderDoc, etc).
 // `name` is the marker name to display in profiling tools.

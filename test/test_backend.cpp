@@ -1955,6 +1955,383 @@ UTEST( Backend, TimerQueryErrors )
     vhFinish();
 }
 
+struct GPUTimer
+{
+    bool debugBlockWaitForBackend;
+};
+
+UTEST_F_SETUP( GPUTimer )
+{
+    if ( !g_testInit ) { vhInit( g_testInitQuiet ); g_testInit = true; }
+    if ( g_vhInit.nullMode || !g_vhDevice->createTimerQuery() ) UTEST_SKIP( "Timestamp queries not supported on this device/backend" );
+    utest_fixture->debugBlockWaitForBackend = g_vhInit.debugBlockWaitForBackend;
+    g_vhInit.debugBlockWaitForBackend = false;
+    vhFinish();
+}
+
+UTEST_F_TEARDOWN( GPUTimer )
+{
+    g_vhInit.debugBlockWaitForBackend = utest_fixture->debugBlockWaitForBackend;
+}
+
+UTEST_F( GPUTimer, NestedScopes )
+{
+    TestLogCapture logs;
+    const vhTimerID frame = 100, pass = 101, child = 102;
+    vhGPUStats stats = { 1.0f, true, 2, 3, 4, 5 };
+    uint8_t before[sizeof( stats )];
+    memcpy( before, &stats, sizeof( stats ) );
+    EXPECT_FALSE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( memcmp( &stats, before, sizeof( stats ) ), 0 );
+
+    vhBeginTimerQuery( frame );
+    vhBeginTimerQuery( pass, true );
+    vhBeginTimerQuery( pass );
+    vhEndTimerQuery( 999 );
+    vhBeginTimerQuery( child, true );
+    vhEndTimerQuery( child );
+    vhEndTimerQuery( pass );
+    vhEndTimerQuery( frame );
+    vhGetPSOCacheSize(); // Backend fence without submitting the list.
+    EXPECT_FALSE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( memcmp( &stats, before, sizeof( stats ) ), 0 );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 2 );
+    EXPECT_TRUE( logs.Contains( "already active" ) );
+    EXPECT_TRUE( logs.Contains( "No active timer" ) );
+    EXPECT_TRUE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( stats.hasPipelineStatistics, g_vhDeviceInfo.pipelineStatistics );
+    EXPECT_EQ( stats.inputPrimitives, 0ull );
+    EXPECT_EQ( stats.vertexInvocations, 0ull );
+    EXPECT_EQ( stats.fragmentInvocations, 0ull );
+    EXPECT_EQ( stats.computeInvocations, 0ull );
+    EXPECT_EQ( vhGetTimerQueryTime( pass ), stats.time );
+    memcpy( before, &stats, sizeof( stats ) );
+    EXPECT_FALSE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( memcmp( &stats, before, sizeof( stats ) ), 0 );
+    EXPECT_TRUE( vhGetGPUStats( child, stats ) );
+    EXPECT_FALSE( stats.hasPipelineStatistics );
+    EXPECT_TRUE( vhGetGPUStats( frame, stats ) );
+    EXPECT_FALSE( stats.hasPipelineStatistics );
+
+    // Even a forced submit after every command must produce one logical sample.
+    g_vhInit.debugBlockWaitForBackend = true;
+    vhBeginTimerQuery( pass, true );
+    vhEndTimerQuery( pass );
+    vhFinish();
+    EXPECT_TRUE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( stats.hasPipelineStatistics, g_vhDeviceInfo.pipelineStatistics );
+    EXPECT_FALSE( vhGetGPUStats( pass, stats ) );
+    EXPECT_EQ( logs.ErrorCount(), 2 );
+}
+
+UTEST_F( GPUTimer, SubmissionBoundaries )
+{
+    if ( g_vhInit.useMetal ) UTEST_SKIP( "Requires Vulkan timer submissions" );
+    TestLogCapture logs;
+    const vhTimerID id = 103;
+    vhGPUStats stats;
+    vhTexture tex = vhAllocTexture();
+    vhCreateTexture2D( tex, "TimerAlias", { 32, 32 }, 1, nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_VIRTUAL );
+    vhFlush();
+    auto req = vhGetTextureMemoryRequirements( tex );
+    ASSERT_GT( req.x, 0ull );
+    vhHeap heap = vhAllocHeap();
+    ASSERT_TRUE( vhCreateHeap( heap, req.x, "TimerHeap" ) );
+    vhBindTextureMemory( tex, heap, 0 );
+    vhFinish();
+    ASSERT_TRUE( vhIsTextureMemoryBound( tex ) );
+
+    vhBeginTimerQuery( id, true );
+    vhGetPSOCacheSize();
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        vhCmdListGet_DeviceStateLocked( nvrhi::CommandQueue::Copy );
+        vhCmdListGet_DeviceStateLocked( nvrhi::CommandQueue::Compute );
+        vhCmdListFlush_DeviceStateLocked( nvrhi::CommandQueue::Compute );
+    }
+    vhActivateTextureAliases( { { tex, nvrhi::ResourceStates::CopyDest } } );
+    vhFinish();
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+
+    static bool s_capturing;
+    static RENDERDOC_API_1_7_0 s_api;
+    s_api.IsFrameCapturing = []() -> uint32_t { return s_capturing; };
+    s_api.StartFrameCapture = []( void*, void* ) { s_capturing = true; };
+    s_api.DiscardFrameCapture = []( void*, void* ) -> uint32_t { s_capturing = false; return 1; };
+    auto* api = g_vhRenderDoc;
+    int version = g_vhRenderDocVersion;
+    g_vhRenderDoc = &s_api;
+    g_vhRenderDocVersion = eRENDERDOC_API_Version_1_4_0;
+    vhCaptureStart();
+    vhBeginTimerQuery( id + 1 );
+    vhEndTimerQuery( id + 1 );
+    vhCaptureEnd( "", true );
+    vhGetPSOCacheSize();
+    g_vhRenderDoc = api;
+    g_vhRenderDocVersion = version;
+    EXPECT_FALSE( s_capturing );
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhDevice->waitForIdle();
+    }
+    EXPECT_TRUE( vhGetGPUStats( id + 1, stats ) );
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    vhEndTimerQuery( id );
+    vhDestroyTexture( tex );
+    vhDestroyHeap( heap );
+    vhFinish();
+    EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+    EXPECT_EQ( stats.hasPipelineStatistics, g_vhDeviceInfo.pipelineStatistics );
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+}
+
+UTEST_F( GPUTimer, CountersAndRingReuse )
+{
+    int32_t startErrors = g_vhErrorCounter.load();
+    const char* vsSource = R"(
+        float4 main( uint id : SV_VertexID ) : SV_Position
+        {
+            float2 p[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };
+            return float4(p[id % 3], 0, 1);
+        }
+    )";
+    const char* psSource = R"(
+        float4 main() : SV_Target0 { return float4(1, 0, 0, 1); }
+    )";
+    const char* csSource = R"(
+        [[vk::image_format("r8")]] RWTexture2D<float> g_Out : register(u0, VRHI_STAGE_SPACE);
+        [numthreads(8, 4, 1)]
+        void main( uint3 id : SV_DispatchThreadID ) { g_Out[id.xy] = float(id.x + id.y) / 255.0; }
+    )";
+    std::vector< uint32_t > vsSpirv, psSpirv, csSpirv;
+    std::string error;
+    ASSERT_TRUE( vhCompileShader( "VS_Timer", vsSource, VRHI_SHADER_STAGE_VERTEX | VRHI_SHADER_SM_6_0, vsSpirv, "main", {}, {}, &error ) );
+    ASSERT_TRUE( vhCompileShader( "PS_Timer", psSource, VRHI_SHADER_STAGE_PIXEL | VRHI_SHADER_SM_6_0, psSpirv, "main", {}, {}, &error ) );
+    ASSERT_TRUE( vhCompileShader( "CS_Timer", csSource, VRHI_SHADER_STAGE_COMPUTE | VRHI_SHADER_SM_6_0, csSpirv, "main", {}, {}, &error ) );
+    vhShader vs = vhAllocShader(), ps = vhAllocShader(), cs = vhAllocShader();
+    vhCreateShader( vs, "VS_Timer", VRHI_SHADER_STAGE_VERTEX, vsSpirv, "main" );
+    vhCreateShader( ps, "PS_Timer", VRHI_SHADER_STAGE_PIXEL, psSpirv, "main" );
+    vhCreateShader( cs, "CS_Timer", VRHI_SHADER_STAGE_COMPUTE, csSpirv, "main" );
+    vhTexture rt = vhAllocTexture(), out = vhAllocTexture();
+    vhCreateTexture2D( rt, "TimerRT", { 32, 32 }, 1, nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_RT );
+    vhCreateTexture2D( out, "TimerOut", { 32, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_COMPUTE_WRITE );
+    const vhStateId gfx = 811, compute = 812;
+    vhState drawState = g_state0;
+    drawState.SetColourAttachment( 0, rt )
+             .SetViewRect( { 0, 0, 32, 32 } )
+             .SetStateFlags( VRHI_STATE_WRITE_MASK | VRHI_STATE_CULL_NONE )
+             .SetProgram( vhCreateGfxProgram( vs, ps ) );
+    vhSetState( gfx, drawState );
+    vhState dispatchState = g_state0;
+    vhState::TextureBinding tb;
+    tb.name = "g_Out";
+    tb.texture = out;
+    tb.dimensionOverride = nvrhi::TextureDimension::Texture2D;
+    tb.formatOverride = nvrhi::Format::R8_UNORM;
+    tb.computeUAV = true;
+    dispatchState.SetTexture( 0, tb ).SetProgram( vhCreateComputeProgram( cs ) );
+    vhSetState( compute, dispatchState );
+    vhFlush();
+
+    const vhTimerID id = 105;
+    vhBeginTimerQuery( id, true );
+    vhDraw( gfx, 6, 3 );
+    vhEndTimerQuery( id );
+    vhBeginTimerQuery( id, true );
+    vhDispatch( compute, { 3, 2, 1 } );
+    vhEndTimerQuery( id );
+    vhDraw( gfx, 6, 64 );
+    vhBeginTimerQuery( id, true );
+    vhDraw( gfx, 3, 2 );
+    vhFlush();
+    vhDraw( gfx, 3, 4 );
+    vhEndTimerQuery( id );
+    vhDraw( gfx, 6, 64 );
+    vhFinish();
+
+    vhGPUStats stats;
+    for ( int i = 0; i < 3; i++ )
+    {
+        EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+        EXPECT_EQ( stats.time, vhGetTimerQueryTime( id ) );
+        EXPECT_EQ( stats.hasPipelineStatistics, g_vhDeviceInfo.pipelineStatistics );
+        if ( !stats.hasPipelineStatistics ) continue;
+        if ( i == 1 )
+        {
+            EXPECT_EQ( stats.inputPrimitives, 0ull );
+            EXPECT_EQ( stats.vertexInvocations, 0ull );
+            EXPECT_EQ( stats.fragmentInvocations, 0ull );
+            EXPECT_EQ( stats.computeInvocations, 192ull );
+        }
+        else
+        {
+            EXPECT_EQ( stats.inputPrimitives, 6ull );
+            EXPECT_GT( stats.vertexInvocations, 0ull );
+            EXPECT_GT( stats.fragmentInvocations, 0ull );
+            EXPECT_EQ( stats.computeInvocations, 0ull );
+        }
+    }
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    vhMem data;
+    vhReadTextureSlow( out, 0, 0, &data );
+    ASSERT_EQ( data.size(), 32u * 8u );
+    EXPECT_NEAR( data[7 * 32 + 23], 30, 1 );
+
+    // The first slot still holds an old timestamp and counters until the GPU runs the reset.
+    {
+        vrhi_test::VhGpuGate gate( utest_result );
+        ASSERT_TRUE( gate.Supported() );
+        gate.WaitBefore();
+        // Some drivers mark results unavailable as soon as a reset is submitted. Check that
+        // we never even ask the driver, including on drivers that expose the previous result.
+        static bool s_readPending;
+        s_readPending = false;
+        auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+        auto getResults = vk.vkGetQueryPoolResults;
+        if ( g_vhVulkanDevice )
+        {
+            vk.vkGetQueryPoolResults = []( VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkQueryResultFlags )
+            {
+                s_readPending = true;
+                return VK_NOT_READY;
+            };
+        }
+        for ( uint32_t i = 1; i <= VRHI_MAX_FRAMES_INFLIGHT + 1; i++ )
+        {
+            vhBeginTimerQuery( id, true );
+            vhDispatch( compute, { i, 1, 1 } );
+            vhEndTimerQuery( id );
+            vhFlush();
+            if ( i == 1 ) gate.CaptureReader();
+            EXPECT_TRUE( gate.Pending() );
+            EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+        }
+        if ( g_vhVulkanDevice ) vk.vkGetQueryPoolResults = getResults;
+        EXPECT_FALSE( s_readPending );
+        EXPECT_FALSE( gate.TimedOut() );
+        gate.Release();
+    }
+    for ( uint32_t i = 1; i <= VRHI_MAX_FRAMES_INFLIGHT; i++ )
+    {
+        EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+        if ( g_vhDeviceInfo.pipelineStatistics ) EXPECT_EQ( stats.computeInvocations, 32ull * i );
+        EXPECT_EQ( stats.inputPrimitives, 0ull );
+    }
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    vhSetState( gfx, g_state0, VRHI_DIRTY_ALL );
+    vhSetState( compute, g_state0, VRHI_DIRTY_ALL );
+    vhDestroyTexture( rt );
+    vhDestroyTexture( out );
+    vhDestroyShader( vs );
+    vhDestroyShader( ps );
+    vhDestroyShader( cs );
+    vhFinish();
+    EXPECT_EQ( g_vhErrorCounter.load(), startErrors );
+}
+
+UTEST_F( GPUTimer, FailuresAndReinit )
+{
+    if ( g_vhInit.useMetal ) UTEST_SKIP( "Requires Vulkan timer submissions" );
+    TestLogCapture logs;
+    const vhTimerID id = 106;
+    vhGPUStats stats;
+    auto& vk = VULKAN_HPP_DEFAULT_DISPATCHER;
+    static PFN_vkCreateQueryPool s_create;
+    static int s_pools;
+    s_create = vk.vkCreateQueryPool;
+    s_pools = 0;
+    vk.vkCreateQueryPool = []( VkDevice device, const VkQueryPoolCreateInfo* info, const VkAllocationCallbacks* allocator, VkQueryPool* pool )
+    {
+        if ( info->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS ) return s_create( device, info, allocator, pool );
+        s_pools++;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    vhBeginTimerQuery( id );
+    vhEndTimerQuery( id );
+    vhFinish();
+    EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+    EXPECT_FALSE( stats.hasPipelineStatistics );
+    EXPECT_EQ( s_pools, 0 );
+    vhBeginTimerQuery( id, true );
+    vhEndTimerQuery( id );
+    vhFinish();
+    vk.vkCreateQueryPool = s_create;
+    EXPECT_EQ( s_pools, g_vhDeviceInfo.pipelineStatistics ? 1 : 0 );
+    EXPECT_EQ( logs.Contains( "vkCreateQueryPool failed" ), g_vhDeviceInfo.pipelineStatistics );
+    EXPECT_EQ( vhGetGPUStats( id, stats ), !g_vhDeviceInfo.pipelineStatistics );
+    logs.Clear();
+
+    // Fail the last segment. Never publish the first, even if it has completed.
+    struct FailedSubmit : vhNullDevice
+    {
+        nvrhi::DeviceHandle device;
+        uint64_t executeCommandLists( nvrhi::ICommandList* const* lists, size_t count, nvrhi::CommandQueue queue ) override
+        {
+            device->executeCommandLists( lists, count, queue );
+            device->waitForIdle();
+            return 0;
+        }
+    };
+    vhBeginTimerQuery( id, true );
+    vhFlush();
+    vhBeginTimerQuery( id + 1 );
+    vhEndTimerQuery( id + 1 );
+    vhEndTimerQuery( id );
+    vhGetPSOCacheSize();
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        auto* failed = new FailedSubmit;
+        failed->device = g_vhDevice;
+        auto handle = nvrhi::DeviceHandle::Create( failed );
+        g_vhDevice = handle;
+        EXPECT_EQ( vhCmdListFlush_DeviceStateLocked(), 0ull );
+        g_vhDevice = failed->device;
+    }
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    EXPECT_FALSE( vhGetGPUStats( id + 1, stats ) );
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+
+    if ( g_vhDeviceInfo.pipelineStatistics )
+    {
+        vhBeginTimerQuery( id, true );
+        vhEndTimerQuery( id );
+        vhBeginTimerQuery( id, true );
+        vhEndTimerQuery( id );
+        vhFinish();
+        static PFN_vkGetQueryPoolResults s_get;
+        static int s_calls;
+        s_get = vk.vkGetQueryPoolResults;
+        s_calls = 0;
+        vk.vkGetQueryPoolResults = []( VkDevice device, VkQueryPool pool, uint32_t index, uint32_t count, size_t size, void* data, VkDeviceSize stride, VkQueryResultFlags flags )
+        {
+            if ( count == 1 && ++s_calls == 1 ) return VK_NOT_READY;
+            if ( count == 1 && s_calls == 2 ) return VK_ERROR_OUT_OF_HOST_MEMORY;
+            return s_get( device, pool, index, count, size, data, stride, flags );
+        };
+        EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+        EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+        vk.vkGetQueryPoolResults = s_get;
+        EXPECT_TRUE( logs.Contains( "vkGetQueryPoolResults failed" ) );
+        EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+        logs.Clear();
+    }
+
+    vhBeginTimerQuery( id, true );
+    vhEndTimerQuery( id );
+    vhShutdown( g_testInitQuiet );
+    vhInit( g_testInitQuiet );
+    EXPECT_EQ( vhStatsBreakdown().timerQueryCount, 0u );
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    vhBeginTimerQuery( id, true );
+    vhEndTimerQuery( id );
+    vhFinish();
+    EXPECT_TRUE( vhGetGPUStats( id, stats ) );
+    EXPECT_FALSE( vhGetGPUStats( id, stats ) );
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+}
+
 UTEST( Backend, ComputeBasicBinding )
 {
     if ( !g_testInit )
