@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1911,4 +1912,112 @@ UTEST_F( Buffer, UpdateOwnedMemoryWritesEntireSource )
         }
     }
     EXPECT_EQ( mismatches, 0 );
+}
+
+// Polls a readback ticket until the backend thread and the GPU have caught up with it.
+static bool PollBufferReadback( vhReadbackID id, vhMem& outData )
+{
+    for ( int attempt = 0; attempt < 20000; attempt++ )
+    {
+        if ( vhGetReadback( id, outData ) ) return true;
+        std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+    }
+    return false;
+}
+
+// The tail of a buffer and a nonzero-offset remainder, plus the three rejection shapes.
+UTEST_F( Buffer, AsyncReadbackRanges )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "GPU readback requires GPU" );
+    vhFlush();
+
+    const uint32_t N = 32;
+    uint8_t expected[N];
+    for ( uint32_t i = 0; i < N; i++ ) expected[i] = ( uint8_t ) ( i * 3 + 7 );
+
+    vhBuffer buf = vhAllocBuffer();
+    vhMem* mem = vhAllocMem( N );
+    memcpy( mem->data(), expected, N );
+    vhCreateStorageBuffer( buf, "AsyncReadbackBuf", mem, N, VRHI_BUFFER_COMPUTE_READ );
+    vhFinish();
+
+    // The last four bytes.
+    vhReadBufferAsync( 5100, buf, N - 4, 4 );
+    vhMem tail;
+    ASSERT_TRUE( PollBufferReadback( 5100, tail ) );
+    ASSERT_EQ( tail.size(), size_t( 4 ) );
+    for ( uint32_t i = 0; i < 4; i++ ) EXPECT_EQ( tail[i], expected[N - 4 + i] );
+
+    // A nonzero-offset remainder: size 0 reads to the end of the buffer.
+    vhReadBufferAsync( 5101, buf, 12, 0 );
+    vhMem rest;
+    ASSERT_TRUE( PollBufferReadback( 5101, rest ) );
+    ASSERT_EQ( rest.size(), size_t( N - 12 ) );
+    for ( uint32_t i = 0; i < N - 12; i++ ) EXPECT_EQ( rest[i], expected[12 + i] );
+
+    // A consumed ticket reports false and leaves the caller's buffer alone.
+    vhMem sentinel = { 0xAB };
+    EXPECT_FALSE( vhGetReadback( 5101, sentinel ) );
+    EXPECT_EQ( sentinel.size(), size_t( 1 ) );
+
+    TestLogCapture logs;
+    struct Case { uint64_t offset; uint64_t size; const char* error; };
+    const Case cases[] = {
+        { 0, N + 1, "exceeds the" },            // one-byte overrun
+        { 8, UINT64_MAX - 4, "exceeds the" },   // wrapped length
+        { N, 0, "is outside the" },             // empty remainder
+        { 1, 4, "must both be" }                // unsupported copy alignment
+    };
+    vhReadbackID ticket = 5102;
+    for ( const auto& test : cases )
+    {
+        logs.Clear();
+        vhReadBufferAsync( ticket, buf, test.offset, test.size );
+        vhMem result = { 0xAB };
+        ASSERT_TRUE( PollBufferReadback( ticket, result ) );
+        EXPECT_TRUE( result.empty() );
+        EXPECT_EQ( logs.ErrorCount(), 1 );
+        EXPECT_TRUE( logs.Contains( test.error ) );
+        ticket++;
+    }
+
+    logs.Clear();
+    vhDestroyBuffer( buf );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+}
+
+// Two requests queued around a write, without vhFinish(), must each hold their own snapshot.
+UTEST_F( Buffer, AsyncReadbackSnapshotsAreOrdered )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "GPU readback requires GPU" );
+    vhFlush();
+
+    const uint32_t N = 64;
+    vhBuffer buf = vhAllocBuffer();
+    vhMem* initial = vhAllocMem( std::vector< uint8_t >( N, 0xA1 ) );
+    vhCreateStorageBuffer( buf, "AsyncSnapshotBuf", initial, N, VRHI_BUFFER_COMPUTE_READ );
+    vhFlush( true );
+
+    vhReadBufferAsync( 5200, buf, 0, N );                                   // snapshot A
+    vhMem* update = vhAllocMem( std::vector< uint8_t >( N, 0xB2 ) );
+    vhUpdateStorageBuffer( buf, update, 0, N );
+    vhReadBufferAsync( 5201, buf, 0, N );                                   // snapshot B
+
+    // Consume B first; the tickets must not be reordered by consumption order.
+    vhMem snapshotB;
+    ASSERT_TRUE( PollBufferReadback( 5201, snapshotB ) );
+    vhMem snapshotA;
+    ASSERT_TRUE( PollBufferReadback( 5200, snapshotA ) );
+
+    ASSERT_EQ( snapshotA.size(), size_t( N ) );
+    ASSERT_EQ( snapshotB.size(), size_t( N ) );
+    for ( uint32_t i = 0; i < N; i++ )
+    {
+        EXPECT_EQ( snapshotA[i], 0xA1 );
+        EXPECT_EQ( snapshotB[i], 0xB2 );
+    }
+
+    vhDestroyBuffer( buf );
+    vhFinish();
 }

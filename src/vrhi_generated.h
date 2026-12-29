@@ -167,6 +167,23 @@ struct VIDL_vhReadTextureSlow
         : texture(_texture), mip(_mip), layer(_layer), outData(_outData) {}
 };
 
+struct VIDL_vhReadTextureAsync
+{
+    static constexpr uint64_t kMagic = 0xAA97E321;
+    uint64_t MAGIC = kMagic;
+    vhReadbackID id;
+    vhTexture texture;
+    int mip;
+    int layer;
+    glm::ivec2 offset;
+    glm::ivec2 extent;
+
+    VIDL_vhReadTextureAsync() = default;
+
+    VIDL_vhReadTextureAsync(vhReadbackID _id, vhTexture _texture, int _mip, int _layer, glm::ivec2 _offset, glm::ivec2 _extent)
+        : id(_id), texture(_texture), mip(_mip), layer(_layer), offset(_offset), extent(_extent) {}
+};
+
 struct VIDL_vhBlitTexture
 {
     static constexpr uint64_t kMagic = 0xD7782E0F;
@@ -386,6 +403,33 @@ struct VIDL_vhReadBufferSlow
 
     VIDL_vhReadBufferSlow(vhBuffer _buffer, uint64_t _offset, uint64_t _size, vhMem* _outData)
         : buffer(_buffer), offset(_offset), size(_size), outData(_outData) {}
+};
+
+struct VIDL_vhReadBufferAsync
+{
+    static constexpr uint64_t kMagic = 0xDCBB2517;
+    uint64_t MAGIC = kMagic;
+    vhReadbackID id;
+    vhBuffer buffer;
+    uint64_t offset;
+    uint64_t size;
+
+    VIDL_vhReadBufferAsync() = default;
+
+    VIDL_vhReadBufferAsync(vhReadbackID _id, vhBuffer _buffer, uint64_t _offset, uint64_t _size)
+        : id(_id), buffer(_buffer), offset(_offset), size(_size) {}
+};
+
+struct VIDL_vhDestroyReadback
+{
+    static constexpr uint64_t kMagic = 0x4FD7587D;
+    uint64_t MAGIC = kMagic;
+    vhReadbackID id;
+
+    VIDL_vhDestroyReadback() = default;
+
+    VIDL_vhDestroyReadback(vhReadbackID _id)
+        : id(_id) {}
 };
 
 struct VIDL_vhCreateHeap
@@ -1305,6 +1349,7 @@ struct VIDLHandler
     virtual void Handle_vhCreateTexture( VIDL_vhCreateTexture* cmd ) { (void) cmd; };
     virtual void Handle_vhUpdateTexture( VIDL_vhUpdateTexture* cmd ) { (void) cmd; };
     virtual void Handle_vhReadTextureSlow( VIDL_vhReadTextureSlow* cmd ) { (void) cmd; };
+    virtual void Handle_vhReadTextureAsync( VIDL_vhReadTextureAsync* cmd ) { (void) cmd; };
     virtual void Handle_vhBlitTexture( VIDL_vhBlitTexture* cmd ) { (void) cmd; };
     virtual void Handle_vhResolveTexture( VIDL_vhResolveTexture* cmd ) { (void) cmd; };
     virtual void Handle_vhCreateVertexBuffer( VIDL_vhCreateVertexBuffer* cmd ) { (void) cmd; };
@@ -1319,6 +1364,8 @@ struct VIDLHandler
     virtual void Handle_vhBlitBuffer( VIDL_vhBlitBuffer* cmd ) { (void) cmd; };
     virtual void Handle_vhDestroyBuffer( VIDL_vhDestroyBuffer* cmd ) { (void) cmd; };
     virtual void Handle_vhReadBufferSlow( VIDL_vhReadBufferSlow* cmd ) { (void) cmd; };
+    virtual void Handle_vhReadBufferAsync( VIDL_vhReadBufferAsync* cmd ) { (void) cmd; };
+    virtual void Handle_vhDestroyReadback( VIDL_vhDestroyReadback* cmd ) { (void) cmd; };
     virtual void Handle_vhCreateHeap( VIDL_vhCreateHeap* cmd ) { (void) cmd; };
     virtual void Handle_vhDestroyHeap( VIDL_vhDestroyHeap* cmd ) { (void) cmd; };
     virtual void Handle_vhBindTextureMemory( VIDL_vhBindTextureMemory* cmd ) { (void) cmd; };
@@ -1444,6 +1491,10 @@ struct VIDLHandler
             HandleLogFunction("Handle_vhReadTextureSlow");
             Handle_vhReadTextureSlow( (VIDL_vhReadTextureSlow*) cmd );
             break;
+        case 0xAA97E321:
+            HandleLogFunction("Handle_vhReadTextureAsync");
+            Handle_vhReadTextureAsync( (VIDL_vhReadTextureAsync*) cmd );
+            break;
         case 0xD7782E0F:
             HandleLogFunction("Handle_vhBlitTexture");
             Handle_vhBlitTexture( (VIDL_vhBlitTexture*) cmd );
@@ -1499,6 +1550,14 @@ struct VIDLHandler
         case 0x9F603B2A:
             HandleLogFunction("Handle_vhReadBufferSlow");
             Handle_vhReadBufferSlow( (VIDL_vhReadBufferSlow*) cmd );
+            break;
+        case 0xDCBB2517:
+            HandleLogFunction("Handle_vhReadBufferAsync");
+            Handle_vhReadBufferAsync( (VIDL_vhReadBufferAsync*) cmd );
+            break;
+        case 0x4FD7587D:
+            HandleLogFunction("Handle_vhDestroyReadback");
+            Handle_vhDestroyReadback( (VIDL_vhDestroyReadback*) cmd );
             break;
         case 0x06E69C4C:
             HandleLogFunction("Handle_vhCreateHeap");

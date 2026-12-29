@@ -522,6 +522,20 @@ glm::u64vec2 vhAllocBindBufferMemory( vhBuffer buffer, vhHeap heap )
     return allocation;
 }
 
+// ------------ Async Readback ------------
+
+bool vhGetReadback( vhReadbackID id, vhMem& outData )
+{
+    return vhBackendQueryReadback( id, outData );
+}
+
+void vhDestroyReadback( vhReadbackID id )
+{
+    auto cmd = vhCmdAlloc<VIDL_vhDestroyReadback>( id );
+    assert( cmd );
+    vhCmdEnqueue( cmd );
+}
+
 void vhCmdListFlushAll_DeviceStateLocked()
 {
     // WARNING: Lock g_nvRHIStateMutex before calling this.

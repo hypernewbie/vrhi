@@ -117,9 +117,9 @@ bool vhVerifyRegionInTexture( const vhFormatInfo& fmt, glm::ivec3 mipDimensions,
         VRHI_ERR( "%s: Invalid offset (%d, %d, %d)\n", debugName, offset.x, offset.y, offset.z );
         return false;
     }
-    if ( offset.x + extent.x > mipDimensions.x ||
-        offset.y + extent.y > mipDimensions.y ||
-        offset.z + extent.z > mipDimensions.z )
+    if ( offset.x > mipDimensions.x - extent.x ||
+        offset.y > mipDimensions.y - extent.y ||
+        offset.z > mipDimensions.z - extent.z )
     {
         VRHI_ERR( "%s: Region [%d, %d, %d] + [%d, %d, %d] exceeds mip dimensions [%d, %d, %d]\n",
             debugName, offset.x, offset.y, offset.z, extent.x, extent.y, extent.z, mipDimensions.x, mipDimensions.y, mipDimensions.z );
@@ -260,6 +260,68 @@ bool vhVerifyTextureAliasState( const nvrhi::TextureDesc& desc, nvrhi::ResourceS
     return true;
 }
 
+bool vhVerifyReadbackTexture( const nvrhi::TextureDesc& desc, const std::vector< vhTextureMipInfo >& mipInfo, int mip, int layer, glm::ivec2 offset, glm::ivec2 extent, const char* debugName )
+{
+    if ( desc.sampleCount != 1 )
+    {
+        VRHI_ERR( "%s: Cannot read a multisampled texture!\n", debugName );
+        return false;
+    }
+    switch ( desc.dimension )
+    {
+        case nvrhi::TextureDimension::Texture2D:
+        case nvrhi::TextureDimension::Texture2DArray:
+        case nvrhi::TextureDimension::TextureCube:
+        case nvrhi::TextureDimension::TextureCubeArray:
+            break;
+        default:
+            VRHI_ERR( "%s: Only 2D textures and individual array layers are supported!\n", debugName );
+            return false;
+    }
+
+    const nvrhi::FormatInfo& format = nvrhi::getFormatInfo( desc.format );
+    if ( format.hasDepth || format.hasStencil )
+    {
+        VRHI_ERR( "%s: Depth/stencil textures are not supported for readback!\n", debugName );
+        return false;
+    }
+    if ( format.bytesPerBlock == 0 || format.blockSize > 1 )
+    {
+        VRHI_ERR( "%s: Format %s is not an uncompressed colour format!\n", debugName, format.name );
+        return false;
+    }
+
+    if ( mip < 0 || mip >= ( int ) mipInfo.size() )
+    {
+        VRHI_ERR( "%s: mip %d out of range (0..%d)\n", debugName, mip, ( int ) mipInfo.size() - 1 );
+        return false;
+    }
+    if ( layer < 0 || layer >= ( int ) desc.arraySize )
+    {
+        VRHI_ERR( "%s: layer %d out of range (0..%d)\n", debugName, layer, ( int ) desc.arraySize - 1 );
+        return false;
+    }
+    if ( extent.x <= 0 || extent.y <= 0 )
+    {
+        VRHI_ERR( "%s: Invalid extent (%d, %d)\n", debugName, extent.x, extent.y );
+        return false;
+    }
+
+    const vhFormatInfo fmt = vhGetFormat( desc.format );
+    if ( !vhVerifyRegionInTexture( fmt, mipInfo[mip].dimensions, glm::ivec3( offset, 0 ), glm::ivec3( extent, 1 ), debugName ) ) return false;
+
+    // Check the packed size in 64 bits before vhGetImageSliceSize() narrows it to int.
+    const uint64_t rowBytes = ( uint64_t ) extent.x * ( uint64_t ) fmt.elementSize;
+    const uint64_t packedBytes = rowBytes * ( uint64_t ) extent.y;
+    if ( rowBytes > ( uint64_t ) INT32_MAX || packedBytes > ( uint64_t ) INT32_MAX )
+    {
+        VRHI_ERR( "%s: Packed size %llu bytes is too large!\n", debugName, packedBytes );
+        return false;
+    }
+
+    return true;
+}
+
 // ------------ Texture Implementation ------------
 
 vhTexture vhAllocTexture()
@@ -391,6 +453,13 @@ void vhReadTextureSlow(
 
     // Wait for readback to complete
     vhFinish();
+}
+
+void vhReadTextureAsync( vhReadbackID id, vhTexture texture, int mip, int layer, glm::ivec2 offset, glm::ivec2 extent )
+{
+    auto cmd = vhCmdAlloc<VIDL_vhReadTextureAsync>( id, texture, mip, layer, offset, extent );
+    assert( cmd );
+    vhCmdEnqueue( cmd );
 }
 
 void vhBlitTexture(

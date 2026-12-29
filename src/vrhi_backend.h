@@ -44,6 +44,8 @@ struct vhBackendTexture
     glm::u64vec2 memoryRequirements = { 0, 0 };
     bool permanentStateAssigned = false;
     bool aliasActivated = false;
+
+    void ReadSlow( vhMem* outData, int mip, int layer ) const;
 };
 
 struct vhBackendBuffer
@@ -54,6 +56,8 @@ struct vhBackendBuffer
     uint32_t stride = 0;
     uint64_t flags = 0;
     std::vector< vhVertexLayoutDef > layout;
+
+    void ReadSlow( vhMem* outData, uint64_t offset, uint64_t size ) const;
 };
 
 struct vhBackendHeap
@@ -92,6 +96,21 @@ struct vhBackendTimerQuery
     int currentFrameIndex = 0;
     float lastQueryTime = 0.0f; // Cached result in seconds
     bool initialised = false;
+};
+
+struct vhBackendReadback
+{
+    nvrhi::StagingTextureHandle stagingTexture;
+    nvrhi::BufferHandle stagingBuffer;
+    nvrhi::EventQueryHandle query;
+    uint64_t rowBytes = 0;
+    uint32_t rowCount = 0;
+    bool abandoned = false;
+
+    bool RecordTexture_DeviceStateLocked( nvrhi::ITexture* source, const VIDL_vhReadTextureAsync* cmd );
+    bool RecordBuffer_DeviceStateLocked( nvrhi::IBuffer* source, uint64_t offset, uint64_t size );
+    bool Ready_DeviceStateLocked() const;
+    void CopyTo( vhMem& outData ) const;
 };
 
 struct vhBackendAccelStruct
@@ -146,6 +165,7 @@ class vhCmdBackendState : public VIDLHandler
     ankerl::unordered_dense::map< vhShaderTable, std::unique_ptr< vhBackendShaderTable > > backendShaderTables;
     ankerl::unordered_dense::map< vhDescriptorTable, std::unique_ptr< vhBackendDescriptorTable > > backendDescriptorTables;
     ankerl::unordered_dense::map< vhTimerID,     std::unique_ptr< vhBackendTimerQuery > >  backendTimerQueries;
+    ankerl::unordered_dense::map< vhReadbackID,  std::unique_ptr< vhBackendReadback > >    backendReadbacks;
     ankerl::unordered_dense::map< vhStateId,     vhState >                                 backendStates;
     ankerl::unordered_dense::map< vhHeap,        std::unique_ptr< vhBackendHeap > >        backendHeaps;
     vhTransientBuffer m_globalUniformBuffer;
@@ -233,14 +253,18 @@ class vhCmdBackendState : public VIDLHandler
 
     void BE_BlitTexture( vhBackendTexture& bdst, vhBackendTexture& bsrc, int dstMip, int srcMip, int dstLayer, int srcLayer, glm::ivec3 dstOffset, glm::ivec3 srcOffset, glm::ivec3 extent );
 
-    void BE_ReadTextureSlow( vhBackendTexture& btex, vhMem* outData, int mip, int layer );
-
     void BE_ResizeBuffer( vhBackendBuffer& bbuf, uint64_t size );
 
     void BE_UpdateBuffer( vhBackendBuffer& bbuf, uint64_t offset, const vhMem* data );
     void BE_UpdateBuffer( vhBackendBuffer& bbuf, uint64_t offset, const void* data, uint64_t size );
 
-    void BE_ReadBufferSlow( vhBackendBuffer& bbuf, vhMem* outData, uint64_t offset, uint64_t size );
+    // Readback
+    void BE_ReadTextureAsync( const vhBackendTexture* btex, const VIDL_vhReadTextureAsync* cmd );
+    void BE_ReadBufferAsync( const vhBackendBuffer* bbuf, const VIDL_vhReadBufferAsync* cmd );
+    vhBackendReadback* BE_BeginReadback( vhReadbackID id, const char* debugName );
+    bool BE_SubmitReadback_DeviceStateLocked( nvrhi::IEventQuery* query );
+    void BE_DestroyReadback( vhReadbackID id );
+    void BE_ReapAbandonedReadbacks_DeviceStateLocked();
 
     nvrhi::FramebufferHandle BE_GetFrameBuffer( const std::vector< vhState::RenderTarget >& colourAttachment, const vhState::RenderTarget& depthAttachment, vhTexture shadingRateImage );
 
@@ -363,6 +387,7 @@ public:
     void Handle_vhCreateTexture( VIDL_vhCreateTexture* cmd ) override;
     void Handle_vhUpdateTexture( VIDL_vhUpdateTexture* cmd ) override;
     void Handle_vhReadTextureSlow( VIDL_vhReadTextureSlow* cmd ) override;
+    void Handle_vhReadTextureAsync( VIDL_vhReadTextureAsync* cmd ) override;
     void Handle_vhBlitTexture( VIDL_vhBlitTexture* cmd ) override;
     void Handle_vhResolveTexture( VIDL_vhResolveTexture* cmd ) override;
     void Handle_vhCreateVertexBuffer( VIDL_vhCreateVertexBuffer* cmd ) override;
@@ -377,6 +402,8 @@ public:
     void Handle_vhBlitBuffer( VIDL_vhBlitBuffer* cmd ) override;
     void Handle_vhDestroyBuffer( VIDL_vhDestroyBuffer* cmd ) override;
     void Handle_vhReadBufferSlow( VIDL_vhReadBufferSlow* cmd ) override;
+    void Handle_vhReadBufferAsync( VIDL_vhReadBufferAsync* cmd ) override;
+    void Handle_vhDestroyReadback( VIDL_vhDestroyReadback* cmd ) override;
     void Handle_vhCreateHeap( VIDL_vhCreateHeap* cmd ) override;
     void Handle_vhDestroyHeap( VIDL_vhDestroyHeap* cmd ) override;
     void Handle_vhBindTextureMemory( VIDL_vhBindTextureMemory* cmd ) override;
@@ -485,6 +512,8 @@ public:
     bool QueryState( vhStateId id, vhState& outState );
 
     float QueryTimer( vhTimerID timerID );
+
+    bool QueryReadback( vhReadbackID id, vhMem& outData );
 
     nvrhi::rt::AccelStructHandle QueryAccelStructHandle( vhAccelStruct as );
 
