@@ -605,7 +605,39 @@ nvrhi::SamplerDesc vhGetSamplerDesc( uint64_t samplerFlags )
         desc.compareFunc = ( cmpFunc < 9 ) ? compareFuncMap[cmpFunc] : nvrhi::ComparisonFunc::Always;
     }
 
+    const uint64_t reduction = samplerFlags & VRHI_SAMPLER_REDUCTION_MASK;
+    if ( reduction == VRHI_SAMPLER_REDUCTION_MIN ) desc.reductionType = nvrhi::SamplerReductionType::Minimum;
+    else if ( reduction == VRHI_SAMPLER_REDUCTION_MAX ) desc.reductionType = nvrhi::SamplerReductionType::Maximum;
+
     return desc;
+}
+
+static bool vhVerifySamplerReduction( uint64_t samplerFlags, const nvrhi::SamplerDesc& desc )
+{
+    const uint64_t reduction = samplerFlags & VRHI_SAMPLER_REDUCTION_MASK;
+    if ( reduction == VRHI_SAMPLER_REDUCTION_NONE ) return true;
+
+    if ( reduction == VRHI_SAMPLER_REDUCTION_MASK )
+    {
+        VRHI_ERR( "vhGetSamplerHandle(): VRHI_SAMPLER_REDUCTION_MIN and VRHI_SAMPLER_REDUCTION_MAX are mutually exclusive.\n" );
+        return false;
+    }
+    if ( samplerFlags & VRHI_SAMPLER_COMPARE_MASK )
+    {
+        VRHI_ERR( "vhGetSamplerHandle(): Reduction samplers do not compare against a reference value.\n" );
+        return false;
+    }
+    if ( ( samplerFlags & ( VRHI_SAMPLER_MIN_ANISOTROPIC | VRHI_SAMPLER_MAG_ANISOTROPIC ) ) || desc.maxAnisotropy > 1.f )
+    {
+        VRHI_ERR( "vhGetSamplerHandle(): Reduction samplers do not support anisotropic filtering.\n" );
+        return false;
+    }
+    if ( !g_vhDeviceInfo.samplerFilterMinmax )
+    {
+        VRHI_ERR( "vhGetSamplerHandle(): Min/max reduction samplers are not supported on this device.\n" );
+        return false;
+    }
+    return true;
 }
 
 static std::unordered_map< uint64_t, nvrhi::SamplerHandle > s_samplerCache;
@@ -615,6 +647,10 @@ nvrhi::SamplerHandle vhGetSamplerHandle( uint64_t samplerFlags )
 {
     nvrhi::SamplerDesc desc = vhGetSamplerDesc( samplerFlags );
     if ( !g_vhDeviceInfo.samplerMipLodBias && desc.mipBias != 0.f )
+    {
+        return nullptr;
+    }
+    if ( !vhVerifySamplerReduction( samplerFlags, desc ) )
     {
         return nullptr;
     }

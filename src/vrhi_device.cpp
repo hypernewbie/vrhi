@@ -611,6 +611,10 @@ void vhInit( bool quiet )
         drawIndirectCountFeatures.drawIndirectCount = VK_TRUE;
         g_vhDeviceInfo.drawIndirectCount = vkbPhys.enable_extension_features_if_present( drawIndirectCountFeatures );
 
+        VkPhysicalDeviceVulkan12Features samplerFilterMinmaxFeatures = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+        samplerFilterMinmaxFeatures.samplerFilterMinmax = VK_TRUE;
+        g_vhDeviceInfo.samplerFilterMinmax = vkbPhys.enable_extension_features_if_present( samplerFilterMinmaxFeatures );
+
         g_vhDeviceInfo.shaderFloat16 = false;
         if ( g_vhInit.shaderFloat16 )
         {
@@ -1127,6 +1131,7 @@ void vhShutdown( bool quiet )
     g_vhDevice = nullptr;
     g_vhVulkanDevice = nullptr;
     g_vhMetalDevice = nullptr;
+    g_vhDeviceInfo.samplerFilterMinmax = false;
 
     if ( g_vulkanDevice != VK_NULL_HANDLE )
     {
@@ -1344,6 +1349,21 @@ nvrhi::FormatSupport vhQueryFormatSupport( nvrhi::Format format )
     }
     std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
     return g_vhDevice->queryFormatSupport( format );
+}
+
+bool vhIsSamplerMinMaxSupported( nvrhi::Format format )
+{
+    if ( !g_vhDeviceInfo.samplerFilterMinmax ) return false;
+    if ( format >= nvrhi::Format::COUNT ) return false;
+
+    const VkFormat vkFormat = nvrhi::vulkan::convertFormat( format );
+    if ( vkFormat == VK_FORMAT_UNDEFINED ) return false;
+
+    std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
+    VkFormatProperties props = {};
+    vkGetPhysicalDeviceFormatProperties( g_vulkanPhysicalDevice, vkFormat, &props );
+    const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+    return ( props.optimalTilingFeatures & required ) == required;
 }
 
 void vhDispatch( vhStateId stateID, glm::uvec3 workGroupCount )

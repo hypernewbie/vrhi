@@ -520,6 +520,43 @@ UTEST( RHI, IndirectCountCapability )
     vhShutdown( g_testInitQuiet );
 }
 
+UTEST( RHI, SamplerMinMaxCapability )
+{
+    TestEnsureShutdown();
+    vhInit( g_testInitQuiet );
+
+    if ( g_vhInit.useMetal || g_vhInit.nullMode )
+    {
+        EXPECT_FALSE( g_vhDeviceInfo.samplerFilterMinmax );
+        EXPECT_FALSE( vhIsSamplerMinMaxSupported( nvrhi::Format::R32_FLOAT ) );
+    }
+    else
+    {
+        VkPhysicalDeviceVulkan12Features v12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+        VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        features.pNext = &v12;
+        vkGetPhysicalDeviceFeatures2( vhGetVkPhysicalDevice(), &features );
+        EXPECT_EQ( g_vhDeviceInfo.samplerFilterMinmax, v12.samplerFilterMinmax == VK_TRUE );
+
+        const VkFormatFeatureFlags required = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+        for ( int i = 0; i < ( int ) nvrhi::Format::COUNT; i++ )
+        {
+            const auto format = ( nvrhi::Format ) i;
+            const VkFormat vkFormat = nvrhi::vulkan::convertFormat( format );
+            VkFormatProperties props = {};
+            if ( vkFormat != VK_FORMAT_UNDEFINED )
+                vkGetPhysicalDeviceFormatProperties( vhGetVkPhysicalDevice(), vkFormat, &props );
+            const bool expected = v12.samplerFilterMinmax && ( props.optimalTilingFeatures & required ) == required;
+            EXPECT_EQ( vhIsSamplerMinMaxSupported( format ), expected );
+        }
+    }
+    EXPECT_FALSE( vhIsSamplerMinMaxSupported( nvrhi::Format::COUNT ) );
+
+    vhShutdown( g_testInitQuiet );
+    EXPECT_FALSE( g_vhDeviceInfo.samplerFilterMinmax );
+    EXPECT_FALSE( vhIsSamplerMinMaxSupported( nvrhi::Format::R32_FLOAT ) );
+}
+
 UTEST( Allocator, FreeList )
 {
     vhAllocatorObjectFreeList allocator( 10 );

@@ -1053,6 +1053,74 @@ UTEST( BackendInternal, ResolveStateCacheFallbackSlots )
     vhFinish();
 }
 
+UTEST( BackendInternal, SamplerReductionResolveCache )
+{
+    if ( !g_testInit )
+    {
+        vhInit( g_testInitQuiet );
+        g_testInit = true;
+    }
+    vhCmdBackendStateTest::Init();
+
+    const uint64_t base = VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT;
+    const bool supported = g_vhDeviceInfo.samplerFilterMinmax;
+
+    TestLogCapture logs;
+    nvrhi::SamplerHandle hStd = vhGetSamplerHandle( base );
+    nvrhi::SamplerHandle hMin = vhGetSamplerHandle( base | VRHI_SAMPLER_REDUCTION_MIN );
+    nvrhi::SamplerHandle hMax = vhGetSamplerHandle( base | VRHI_SAMPLER_REDUCTION_MAX );
+    EXPECT_NE( hStd, nullptr );
+    EXPECT_EQ( hMin != nullptr, supported );
+    EXPECT_EQ( hMax != nullptr, supported );
+    if ( supported )
+    {
+        EXPECT_NE( hMin, hStd );
+        EXPECT_NE( hMax, hStd );
+        EXPECT_NE( hMin, hMax );
+    }
+
+    vhBackendShader shader;
+    shader.flags = VRHI_SHADER_STAGE_COMPUTE;
+    vhBackendShader* shaderPtr = &shader;
+    const uint32_t stage = VRHI_SHADER_STAGE_COMPUTE;
+
+    struct Case
+    {
+        uint64_t flags;
+        nvrhi::SamplerHandle handle;
+    };
+    const Case cases[] = {
+        { base, hStd },
+        { base | VRHI_SAMPLER_REDUCTION_MIN, hMin },
+        { base | VRHI_SAMPLER_REDUCTION_MAX, hMax },
+        { base | VRHI_SAMPLER_REDUCTION_MIN | VRHI_SAMPLER_REDUCTION_MAX, nullptr },
+        { base, hStd },
+    };
+
+    vhState state;
+    vhStateResolveCache scache;
+    for ( const Case& c : cases )
+    {
+        logs.Clear();
+        scache.Clear();
+        state.SetSampler( 0, c.flags, 0 );
+        vhCmdBackendStateTest::PreSubmitCommon_ResolveStateCache( state, &shaderPtr, 1, scache );
+        EXPECT_EQ( scache.init, c.handle != nullptr );
+        EXPECT_EQ( logs.ErrorCount() == 0, c.handle != nullptr );
+
+        if ( scache.init )
+        {
+            nvrhi::BindingSetItem outItem;
+            const auto item = nvrhi::BindingLayoutItem::Sampler( g_vhInit.shaderMake_sRegShift );
+            EXPECT_TRUE( vhCmdBackendStateTest::PreSubmitCommon_FindResource( state, stage, scache, item, outItem ) );
+            EXPECT_EQ( outItem.resourceHandle, c.handle );
+        }
+    }
+
+    vhCmdBackendStateTest::Shutdown();
+    vhFinish();
+}
+
 
 
 UTEST( Backend, Util_WriteGlobalUniform )

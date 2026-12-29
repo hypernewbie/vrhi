@@ -902,6 +902,19 @@ UTEST( Sampler, MaskNonOverlap )
     EXPECT_EQ( VRHI_SAMPLER_BORDER_COLOUR_MASK & VRHI_SAMPLER_MAX_ANISOTROPY_MASK, 0u );
 
     EXPECT_EQ( VRHI_SAMPLER_SAMPLE_STENCIL & VRHI_SAMPLER_MAX_ANISOTROPY_MASK, 0u );
+
+    // Reduction (64-bit word) against every low-word mask
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_U_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_V_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_W_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_MIN_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_MAG_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_MIP_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_COMPARE_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_MIPBIAS_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_BORDER_COLOUR_MASK, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_SAMPLE_STENCIL, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK & VRHI_SAMPLER_MAX_ANISOTROPY_MASK, 0ull );
 }
 
 UTEST( Sampler, ValuesWithinMask )
@@ -1004,6 +1017,13 @@ UTEST( Sampler, ShiftAlignment )
     // Max Anisotropy: bits 29-31
     EXPECT_EQ( VRHI_SAMPLER_MAX_ANISOTROPY_SHIFT, 29 );
     EXPECT_EQ( VRHI_SAMPLER_MAX_ANISOTROPY_MASK, 0x7u << VRHI_SAMPLER_MAX_ANISOTROPY_SHIFT );
+
+    // Reduction: bits 32-33 (the low 32 bits are full)
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_SHIFT, 32 );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MASK, 0x3ull << VRHI_SAMPLER_REDUCTION_SHIFT );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_NONE, 0ull );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MIN, 1ull << VRHI_SAMPLER_REDUCTION_SHIFT );
+    EXPECT_EQ( VRHI_SAMPLER_REDUCTION_MAX, 2ull << VRHI_SAMPLER_REDUCTION_SHIFT );
 }
 
 UTEST( Sampler, ValueUniqueness )
@@ -1055,6 +1075,11 @@ UTEST( Sampler, ValueUniqueness )
     EXPECT_NE( VRHI_SAMPLER_COMPARE_LESS, VRHI_SAMPLER_COMPARE_NOTEQUAL );
     EXPECT_NE( VRHI_SAMPLER_COMPARE_LESS, VRHI_SAMPLER_COMPARE_NEVER );
     EXPECT_NE( VRHI_SAMPLER_COMPARE_LESS, VRHI_SAMPLER_COMPARE_ALWAYS );
+
+    // Reduction values are distinct
+    EXPECT_NE( VRHI_SAMPLER_REDUCTION_MIN, VRHI_SAMPLER_REDUCTION_MAX );
+    EXPECT_NE( VRHI_SAMPLER_REDUCTION_MIN, VRHI_SAMPLER_REDUCTION_NONE );
+    EXPECT_NE( VRHI_SAMPLER_REDUCTION_MAX, VRHI_SAMPLER_REDUCTION_NONE );
 
     // Anisotropy level values are distinct
     EXPECT_NE( VRHI_SAMPLER_ANISOTROPY_1, VRHI_SAMPLER_ANISOTROPY_2 );
@@ -1140,7 +1165,7 @@ UTEST( Sampler, MaxAnisotropyMacro )
 
 UTEST( Sampler, BitsMaskCoverage )
 {
-    uint32_t allMasks =
+    uint64_t allMasks =
         VRHI_SAMPLER_U_MASK |
         VRHI_SAMPLER_V_MASK |
         VRHI_SAMPLER_W_MASK |
@@ -1151,12 +1176,20 @@ UTEST( Sampler, BitsMaskCoverage )
         VRHI_SAMPLER_MIPBIAS_MASK |
         VRHI_SAMPLER_BORDER_COLOUR_MASK |
         VRHI_SAMPLER_SAMPLE_STENCIL |
-        VRHI_SAMPLER_MAX_ANISOTROPY_MASK;
+        VRHI_SAMPLER_MAX_ANISOTROPY_MASK |
+        VRHI_SAMPLER_REDUCTION_MASK;
 
     EXPECT_EQ( VRHI_SAMPLER_BITS_MASK, allMasks );
 
-    // Verify full 32-bit coverage
-    EXPECT_EQ( VRHI_SAMPLER_BITS_MASK, 0xFFFFFFFFu );
+    // The low word keeps its full 32-bit coverage; the high word holds only the reduction bits.
+    EXPECT_EQ( VRHI_SAMPLER_BITS_MASK & 0xFFFFFFFFu, 0xFFFFFFFFu );
+    EXPECT_EQ( VRHI_SAMPLER_BITS_MASK >> 32, VRHI_SAMPLER_REDUCTION_MASK >> 32 );
+
+    // Sampler flags share a 64-bit word with the texture flags and must stay disjoint.
+    const uint64_t textureFlags =
+        VRHI_TEXTURE_RT | VRHI_TEXTURE_COMPUTE_WRITE | VRHI_TEXTURE_SRGB |
+        VRHI_TEXTURE_BLIT_DST | VRHI_TEXTURE_VIRTUAL;
+    EXPECT_EQ( VRHI_SAMPLER_BITS_MASK & textureFlags, 0ull );
 }
 
 UTEST( Sampler, CombinedFlagExtraction )
@@ -1744,6 +1777,51 @@ UTEST( Sampler, GetSamplerDesc )
 
         EXPECT_EQ( desc.reductionType, nvrhi::SamplerReductionType::Comparison );
     }
+
+    // Case 6: Min/Max Reduction
+    {
+        uint64_t flags = VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT | VRHI_SAMPLER_REDUCTION_MIN;
+        nvrhi::SamplerDesc desc = vhGetSamplerDesc( flags );
+
+        EXPECT_EQ( desc.reductionType, nvrhi::SamplerReductionType::Minimum );
+        EXPECT_TRUE( desc.minFilter );
+        EXPECT_TRUE( desc.magFilter );
+        EXPECT_FALSE( desc.mipFilter );
+        EXPECT_EQ( desc.addressU, nvrhi::SamplerAddressMode::Clamp );
+
+        flags = VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT | VRHI_SAMPLER_REDUCTION_MAX;
+        desc = vhGetSamplerDesc( flags );
+
+        EXPECT_EQ( desc.reductionType, nvrhi::SamplerReductionType::Maximum );
+        EXPECT_TRUE( desc.minFilter );
+        EXPECT_TRUE( desc.magFilter );
+        EXPECT_FALSE( desc.mipFilter );
+    }
+
+    // Case 7: Every compare value keeps its own function and stays a comparison sampler
+    {
+        struct Case
+        {
+            uint64_t flags;
+            nvrhi::ComparisonFunc func;
+        };
+        const Case cases[] = {
+            { VRHI_SAMPLER_COMPARE_LESS, nvrhi::ComparisonFunc::Less },
+            { VRHI_SAMPLER_COMPARE_LEQUAL, nvrhi::ComparisonFunc::LessOrEqual },
+            { VRHI_SAMPLER_COMPARE_EQUAL, nvrhi::ComparisonFunc::Equal },
+            { VRHI_SAMPLER_COMPARE_GEQUAL, nvrhi::ComparisonFunc::GreaterOrEqual },
+            { VRHI_SAMPLER_COMPARE_GREATER, nvrhi::ComparisonFunc::Greater },
+            { VRHI_SAMPLER_COMPARE_NOTEQUAL, nvrhi::ComparisonFunc::NotEqual },
+            { VRHI_SAMPLER_COMPARE_NEVER, nvrhi::ComparisonFunc::Never },
+            { VRHI_SAMPLER_COMPARE_ALWAYS, nvrhi::ComparisonFunc::Always },
+        };
+        for ( const Case& c : cases )
+        {
+            nvrhi::SamplerDesc desc = vhGetSamplerDesc( c.flags );
+            EXPECT_EQ( desc.reductionType, nvrhi::SamplerReductionType::Comparison );
+            EXPECT_EQ( desc.compareFunc, c.func );
+        }
+    }
 }
 
 UTEST( ResourceQueries, Texture )
@@ -1847,6 +1925,15 @@ UTEST( Sampler, HashingCoversAllFields )
     d = base;
     d.compareFunc = nvrhi::ComparisonFunc::Less;
     EXPECT_NE( baseHash, vhHashSamplerDesc( d ) );
+
+    d = base;
+    d.reductionType = nvrhi::SamplerReductionType::Minimum;
+    const uint64_t minHash = vhHashSamplerDesc( d );
+    EXPECT_NE( baseHash, minHash );
+
+    d.reductionType = nvrhi::SamplerReductionType::Maximum;
+    EXPECT_NE( baseHash, vhHashSamplerDesc( d ) );
+    EXPECT_NE( minHash, vhHashSamplerDesc( d ) );
 }
 
 UTEST( Sampler, HandleCaching )
@@ -1882,6 +1969,72 @@ UTEST( Sampler, MipBiasHandle )
     // Non-zero bias is only valid when the device reports the capability; create must agree with the flag.
     nvrhi::SamplerHandle sampler = vhGetSamplerHandle( VRHI_SAMPLER_MIPBIAS( 0.5f ) );
     EXPECT_EQ( g_vhDeviceInfo.samplerMipLodBias, sampler != nullptr );
+}
+
+UTEST( Sampler, ReductionHandle )
+{
+    if ( !g_testInit )
+    {
+        vhInit( g_testInitQuiet );
+        g_testInit = true;
+    }
+
+    TestLogCapture logs;
+    const uint64_t base = VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT;
+    struct Case
+    {
+        uint64_t flags;
+        const char* error;
+    };
+    // Invalid combinations never produce a handle, on any device.
+    const Case invalid[] = {
+        { base | VRHI_SAMPLER_REDUCTION_MIN | VRHI_SAMPLER_REDUCTION_MAX, "mutually exclusive" },
+        { base | VRHI_SAMPLER_REDUCTION_MIN | VRHI_SAMPLER_COMPARE_LESS, "do not compare" },
+        { base | VRHI_SAMPLER_REDUCTION_MAX | VRHI_SAMPLER_COMPARE_ALWAYS, "do not compare" },
+        { base | VRHI_SAMPLER_REDUCTION_MIN | VRHI_SAMPLER_MIN_ANISOTROPIC, "anisotropic" },
+        { base | VRHI_SAMPLER_REDUCTION_MAX | VRHI_SAMPLER_MAG_ANISOTROPIC, "anisotropic" },
+        { base | VRHI_SAMPLER_REDUCTION_MAX | VRHI_SAMPLER_ANISOTROPY_16, "anisotropic" },
+    };
+    for ( const Case& c : invalid )
+    {
+        logs.Clear();
+        EXPECT_EQ( vhGetSamplerHandle( c.flags ), nullptr );
+        EXPECT_EQ( logs.ErrorCount(), 1 );
+        EXPECT_TRUE( logs.Contains( c.error ) );
+    }
+}
+
+UTEST( Sampler, ReductionFlagsRoundTrip )
+{
+    if ( !g_testInit )
+    {
+        vhInit( g_testInitQuiet );
+        g_testInit = true;
+    }
+
+    // The reduction bits sit above the 32-bit word; the state path must carry every bit losslessly.
+    const uint64_t flags[] = {
+        VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT | VRHI_SAMPLER_REDUCTION_MIN,
+        VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT | VRHI_SAMPLER_REDUCTION_MAX | VRHI_SAMPLER_MIPBIAS( -0.5f ),
+        VRHI_SAMPLER_ANISOTROPY_16 | VRHI_SAMPLER_COMPARE_ALWAYS | VRHI_SAMPLER_SAMPLE_STENCIL,
+    };
+
+    const vhStateId sid = 8477;
+    for ( uint64_t f : flags )
+    {
+        vhState state;
+        state.SetSampler( 0, f, 0, "RT_Reduction" );
+        vhSetState( sid, state );
+        vhFlush( true );
+
+        vhState back;
+        ASSERT_TRUE( vhGetState( sid, back ) );
+        ASSERT_EQ( back.samplers.size(), 1u );
+        EXPECT_EQ( back.samplers[0].flags, f );
+    }
+
+    vhSetState( sid, g_state0, VRHI_DIRTY_ALL );
+    vhFinish();
 }
 
 UTEST( Texture, GetImageMaxMipCount )
