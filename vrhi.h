@@ -890,6 +890,14 @@ constexpr uint32_t VRHI_UAB_UNIFORM_TEXEL_BUFFER        = 0x10;
 constexpr uint32_t VRHI_UAB_STORAGE_TEXEL_BUFFER        = 0x20;
 constexpr uint32_t VRHI_UAB_UPDATE_UNUSED_WHILE_PENDING = 0x40;
 
+constexpr uint32_t VRHI_SUBGROUP_BASIC            = 0x01;
+constexpr uint32_t VRHI_SUBGROUP_VOTE             = 0x02;
+constexpr uint32_t VRHI_SUBGROUP_ARITHMETIC       = 0x04;
+constexpr uint32_t VRHI_SUBGROUP_BALLOT           = 0x08;
+constexpr uint32_t VRHI_SUBGROUP_SHUFFLE          = 0x10;
+constexpr uint32_t VRHI_SUBGROUP_SHUFFLE_RELATIVE = 0x20;
+constexpr uint32_t VRHI_SUBGROUP_QUAD             = 0x40;
+
 struct vhDeviceInfo
 {
     std::string name;           // "NVIDIA GeForce RTX 4090 - Discrete GPU"
@@ -908,6 +916,9 @@ struct vhDeviceInfo
     bool presentWait = false;
     bool samplerMipLodBias = false;   // non-zero VRHI_SAMPLER_MIPBIAS is accepted by vhGetSamplerHandle
     bool drawIndirectCount = false;  // Indexed indirect draws can read a draw count from a buffer.
+
+    nvrhi::ShaderType subgroupStages = nvrhi::ShaderType::None;   // Compute, Vertex, Pixel
+    uint32_t subgroupOperations = 0;   // VRHI_SUBGROUP_* mask common to all reported stages
 
     uint32_t maxTextureSize = 0;
     uint32_t maxColorAttachments = 0;
@@ -952,6 +963,7 @@ uint64_t vhGetFrameNumber();
 //
 // For features that require additional information (e.g. VRS tile size), pass an optional
 // output struct via `pInfo` with size `infoSize`. See nvrhi::Feature for available features.
+// On Vulkan, WaveLaneCountMinMax returns the default subgroup size for both counts.
 bool vhQueryFeatureSupport( nvrhi::Feature feature, void* pInfo = nullptr, size_t infoSize = 0 );
 
 // Queries the supported operations for a specific texture/buffer format.

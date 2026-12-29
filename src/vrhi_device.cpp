@@ -479,7 +479,9 @@ void vhInit( bool quiet )
         g_vulkanPhysicalDevice = vkbPhys.physical_device;
         if ( !quiet ) VRHI_LOG( "    Selected GPU Device: %s\n", vkbPhys.name.c_str() );
 
+        VkPhysicalDeviceSubgroupProperties subgroupProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
         VkPhysicalDeviceVulkan12Properties v12Props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+        v12Props.pNext = &subgroupProps;
         VkPhysicalDeviceDriverProperties driverProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
         driverProps.pNext = &v12Props;
         VkPhysicalDeviceProperties2 props2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -513,6 +515,7 @@ void vhInit( bool quiet )
         g_vhDeviceInfo.apiVersion = std::to_string( VK_API_VERSION_MAJOR( props2.properties.apiVersion ) ) + "." +
             std::to_string( VK_API_VERSION_MINOR( props2.properties.apiVersion ) ) + "." +
             std::to_string( VK_API_VERSION_PATCH( props2.properties.apiVersion ) );
+        vhGetSubgroupSupport( subgroupProps, g_vhDeviceInfo.subgroupStages, g_vhDeviceInfo.subgroupOperations );
         g_vhDeviceInfo.maxTextureSize = props2.properties.limits.maxImageDimension2D;
         g_vhDeviceInfo.maxColorAttachments = props2.properties.limits.maxColorAttachments;
         g_vhDeviceInfo.maxBindlessSampledImages  = std::min( props2.properties.limits.maxPerStageDescriptorSampledImages,  props2.properties.limits.maxDescriptorSetSampledImages );
@@ -1147,6 +1150,8 @@ void vhShutdown( bool quiet )
         g_vulkanInstance = VK_NULL_HANDLE;
     }
 
+    g_vhDeviceInfo.subgroupStages = nvrhi::ShaderType::None;
+    g_vhDeviceInfo.subgroupOperations = 0;
     g_vhNullMode = false;
 }
 
@@ -1271,6 +1276,30 @@ vhResourceBreakdown vhStatsBreakdown()
 uint64_t vhGetFrameNumber()
 {
     return g_vhFrameCount.load();
+}
+
+void vhGetSubgroupSupport( const VkPhysicalDeviceSubgroupProperties& props, nvrhi::ShaderType& stages, uint32_t& operations )
+{
+    stages = nvrhi::ShaderType::None;
+    operations = 0;
+    if ( !props.subgroupSize || !( props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT ) ) return;
+
+    if ( props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT ) stages = stages | nvrhi::ShaderType::Compute;
+    if ( props.supportedStages & VK_SHADER_STAGE_VERTEX_BIT ) stages = stages | nvrhi::ShaderType::Vertex;
+    if ( props.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT ) stages = stages | nvrhi::ShaderType::Pixel;
+    if ( stages == nvrhi::ShaderType::None ) return;
+
+    operations = VRHI_SUBGROUP_BASIC;
+    if ( props.supportedOperations & VK_SUBGROUP_FEATURE_VOTE_BIT ) operations |= VRHI_SUBGROUP_VOTE;
+    if ( props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT ) operations |= VRHI_SUBGROUP_ARITHMETIC;
+    if ( props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT ) operations |= VRHI_SUBGROUP_BALLOT;
+    if ( props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT ) operations |= VRHI_SUBGROUP_SHUFFLE;
+    if ( props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT ) operations |= VRHI_SUBGROUP_SHUFFLE_RELATIVE;
+
+    // Without quadOperationsInAllStages, only compute and fragment shaders can use quads.
+    if ( ( props.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT ) &&
+        ( props.quadOperationsInAllStages || !( stages & nvrhi::ShaderType::Vertex ) ) )
+        operations |= VRHI_SUBGROUP_QUAD;
 }
 
 bool vhQueryFeatureSupport_Internal( nvrhi::Feature feature, void* pInfo, size_t infoSize )
