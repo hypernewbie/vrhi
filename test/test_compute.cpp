@@ -3172,3 +3172,126 @@ UTEST_F( Compute, Volume3DThroughShader )
     EXPECT_EQ( checkMip( mip0, 0, W, H, D, 0 ), 0 );
     EXPECT_EQ( checkMip( mip1, 1, W1, H1, D1, OUT0 ), 0 );
 }
+
+// --------------------------------------------------------------------------
+// SamplerReduction
+// --------------------------------------------------------------------------
+
+UTEST_F( Compute, SamplerReduction_MinMaxLinear )
+{
+    if ( g_vhInit.nullMode ) { UTEST_SKIP( "GPU required" ); }
+    const auto format = nvrhi::Format::R32_FLOAT;
+    if ( ( vhQueryFormatSupport( format ) & nvrhi::FormatSupport::ShaderSample ) == nvrhi::FormatSupport::None )
+        UTEST_SKIP( "R32_FLOAT linear filtering unsupported" );
+    vhFlush( true );
+
+    // Slice 0 samples each 2x2 footprint centre. Slice 1 samples the texel centres.
+    const char* csSource = R"(
+        Texture2D<float> g_Tex : register(t0, VRHI_STAGE_SPACE);
+        SamplerState g_Sampler : register(s0, VRHI_STAGE_SPACE);
+        RWStructuredBuffer<float> g_Out : register(u0, VRHI_STAGE_SPACE);
+
+        [numthreads(1, 1, 1)]
+        void main(uint3 id : SV_DispatchThreadID)
+        {
+            uint w, h;
+            g_Tex.GetDimensions(w, h);
+            float2 uv = (float2(id.xy) + (id.z == 0 ? 1.0 : 0.5)) / float2(w, h);
+            g_Out[(id.z * h + id.y) * w + id.x] = g_Tex.SampleLevel(g_Sampler, uv, 0.0);
+        }
+    )";
+    std::vector< uint32_t > spirv; std::string err;
+    ASSERT_TRUE( vhCompileShader( "CS_ReductionSample", csSource, VRHI_SHADER_STAGE_COMPUTE | VRHI_SHADER_SM_6_0, spirv, "main", {}, {}, &err ) );
+    vhShader cs = vhAllocShader();
+    vhCreateShader( cs, "CS_ReductionSample", VRHI_SHADER_STAGE_COMPUTE, spirv, "main" );
+
+    const vhStateId sid = 9900;
+    const uint64_t base = VRHI_SAMPLER_UVW_CLAMP | VRHI_SAMPLER_MIP_POINT;
+    const uint64_t invalid = VRHI_SAMPLER_REDUCTION_MIN | VRHI_SAMPLER_REDUCTION_MAX;
+    std::vector< uint64_t > modes = { VRHI_SAMPLER_REDUCTION_NONE };
+    if ( vhIsSamplerMinMaxSupported( format ) )
+    {
+        modes.push_back( VRHI_SAMPLER_REDUCTION_MIN );
+        modes.push_back( VRHI_SAMPLER_REDUCTION_MAX );
+    }
+    modes.push_back( invalid );
+    modes.push_back( VRHI_SAMPLER_REDUCTION_NONE );
+
+    struct Case
+    {
+        int w, h;
+        std::vector< float > texels;
+    };
+    const Case cases[] = {
+        { 2, 2, { 0, 2, 6, 8 } },
+        { 5, 3, { 0, 7, 3, 10, 100, 3, 10, 6, 2, 9, -50, 2, 9, 5, 1 } },
+        { 1, 5, { 3, -1, 7, 0, 2 } },
+        { 5, 1, { 4, -3, 9, 1, 6 } },
+        { 1, 1, { 5 } },
+    };
+    for ( const Case& c : cases )
+    {
+        vhMem* data = vhAllocMem( c.texels.size() * sizeof( float ) );
+        memcpy( data->data(), c.texels.data(), data->size() );
+        vhTexture tex = vhAllocTexture();
+        vhCreateTexture2D( tex, "Reduction", { c.w, c.h }, 1, format, VRHI_TEXTURE_NONE, data );
+
+        const unsigned slices = c.w == 2 && c.h == 2 ? 2 : 1;
+        const size_t count = slices * c.texels.size();
+        const size_t bytes = count * sizeof( float );
+        const std::vector< float > sentinel( count, -7777.f );
+        vhBuffer out = vhAllocBuffer();
+        vhBuffer results = vhAllocBuffer();
+        vhCreateStorageStructuredBuffer( out, "ReductionOut", nullptr, bytes, sizeof( float ) );
+        vhCreateStorageStructuredBuffer( results, "ReductionResults", nullptr, bytes * modes.size(), sizeof( float ) );
+
+        vhState state;
+        state.SetProgram( vhCreateComputeProgram( cs ) );
+        state.SetTexture( 0, { .name = "g_Tex", .texture = tex } );
+        state.SetBuffer( 0, { .name = "g_Out", .buffer = out, .computeUAV = true } );
+
+        // Change only the sampler. Save each result without flushing between dispatches.
+        TestLogCapture logs;
+        for ( size_t i = 0; i < modes.size(); i++ )
+        {
+            vhUpdateStorageBufferSpan( out, sentinel.data(), 0, bytes );
+            state.SetSampler( 0, { .name = "g_Sampler", .flags = base | modes[i] } );
+            vhSetState( sid, state );
+            vhDispatch( sid, { c.w, c.h, slices } );
+            vhBlitBuffer( results, out, i * bytes, 0, bytes );
+        }
+
+        vhMem rd;
+        vhReadBufferSlow( results, 0, bytes * modes.size(), &rd );
+        EXPECT_TRUE( logs.Contains( "mutually exclusive" ) );
+        ASSERT_EQ( rd.size(), bytes * modes.size() );
+        const float* got = ( const float* ) rd.data();
+        for ( size_t i = 0; i < modes.size(); i++ )
+        {
+            for ( int y = 0; y < c.h; y++ )
+            for ( int x = 0; x < c.w; x++ )
+            {
+                const int x1 = std::min( x + 1, c.w - 1 );
+                const int y1 = std::min( y + 1, c.h - 1 );
+                const int p = y * c.w + x;
+                const float t00 = c.texels[p], t10 = c.texels[y * c.w + x1];
+                const float t01 = c.texels[y1 * c.w + x], t11 = c.texels[y1 * c.w + x1];
+                float expected = ( t00 + t10 + t01 + t11 ) * 0.25f;
+                if ( modes[i] == VRHI_SAMPLER_REDUCTION_MIN ) expected = std::min( { t00, t10, t01, t11 } );
+                if ( modes[i] == VRHI_SAMPLER_REDUCTION_MAX ) expected = std::max( { t00, t10, t01, t11 } );
+                if ( modes[i] == invalid ) expected = sentinel[p];
+                EXPECT_NEAR( got[i * count + p], expected, 0.0001f );
+                if ( slices == 2 ) EXPECT_EQ( got[i * count + c.texels.size() + p], modes[i] == invalid ? sentinel[p] : t00 );
+            }
+        }
+
+        vhSetState( sid, g_state0, VRHI_DIRTY_ALL );
+        vhDestroyBuffer( results );
+        vhDestroyBuffer( out );
+        vhDestroyTexture( tex );
+        vhFinish();
+    }
+
+    vhDestroyShader( cs );
+    vhFinish();
+}

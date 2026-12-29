@@ -405,6 +405,14 @@ constexpr uint32_t VRHI_SAMPLER_ANISOTROPY_8      = VRHI_SAMPLER_MAX_ANISOTROPY(
 constexpr uint32_t VRHI_SAMPLER_ANISOTROPY_16     = VRHI_SAMPLER_MAX_ANISOTROPY( 4 );
 constexpr uint32_t VRHI_SAMPLER_NONE              = 0x00000000;
 
+// Select the smallest or largest contributing texel instead of the weighted average.
+// Do not combine MIN and MAX, or use either with comparison or anisotropic filtering.
+constexpr uint64_t VRHI_SAMPLER_REDUCTION_NONE    = 0x0000000000000000;
+constexpr uint64_t VRHI_SAMPLER_REDUCTION_MIN     = 0x0000000100000000;
+constexpr uint64_t VRHI_SAMPLER_REDUCTION_MAX     = 0x0000000200000000;
+constexpr uint64_t VRHI_SAMPLER_REDUCTION_SHIFT   = 32;
+constexpr uint64_t VRHI_SAMPLER_REDUCTION_MASK    = 0x0000000300000000;
+
 constexpr uint32_t VRHI_SAMPLER_POINT = (
     VRHI_SAMPLER_MIN_POINT |
     VRHI_SAMPLER_MAG_POINT |
@@ -429,7 +437,7 @@ constexpr uint32_t VRHI_SAMPLER_UVW_WRAP = (
     VRHI_SAMPLER_V_WRAP |
     VRHI_SAMPLER_W_WRAP );
 
-constexpr uint32_t VRHI_SAMPLER_BITS_MASK = (
+constexpr uint64_t VRHI_SAMPLER_BITS_MASK = (
     VRHI_SAMPLER_U_MASK |
     VRHI_SAMPLER_V_MASK |
     VRHI_SAMPLER_W_MASK |
@@ -440,7 +448,8 @@ constexpr uint32_t VRHI_SAMPLER_BITS_MASK = (
     VRHI_SAMPLER_MIPBIAS_MASK |
     VRHI_SAMPLER_BORDER_COLOUR_MASK |
     VRHI_SAMPLER_SAMPLE_STENCIL |
-    VRHI_SAMPLER_MAX_ANISOTROPY_MASK );
+    VRHI_SAMPLER_MAX_ANISOTROPY_MASK |
+    VRHI_SAMPLER_REDUCTION_MASK );
 
 // --------------------------------------------------------------------------
 // State
@@ -916,6 +925,7 @@ struct vhDeviceInfo
     bool presentWait = false;
     bool samplerMipLodBias = false;   // non-zero VRHI_SAMPLER_MIPBIAS is accepted by vhGetSamplerHandle
     bool drawIndirectCount = false;  // Indexed indirect draws can read a draw count from a buffer.
+    bool samplerFilterMinmax = false; // Min/max reduction enabled. Check the view format with vhIsSamplerMinMaxSupported.
 
     nvrhi::ShaderType subgroupStages = nvrhi::ShaderType::None;   // Compute, Vertex, Pixel
     uint32_t subgroupOperations = 0;   // VRHI_SUBGROUP_* mask common to all reported stages
@@ -970,6 +980,10 @@ bool vhQueryFeatureSupport( nvrhi::Feature feature, void* pInfo = nullptr, size_
 // Returns a bitmask of nvrhi::FormatSupport flags indicating what operations
 // the format can be used for (e.g. RenderTarget, ShaderSample, UAV, etc).
 nvrhi::FormatSupport vhQueryFormatSupport( nvrhi::Format format );
+
+// Check the sampled view's format before selecting VRHI_SAMPLER_REDUCTION_MIN or MAX.
+// Only identity views are supported. Unsupported requests do not fall back to linear filtering.
+bool vhIsSamplerMinMaxSupported( nvrhi::Format format );
 
 // Flushes the command queue to the backend.
 //
