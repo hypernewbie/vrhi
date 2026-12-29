@@ -1380,6 +1380,133 @@ UTEST_F( Compute, Atomics_BufferUAV )
     vhFinish();
 }
 
+static bool SupportsWaveMin( nvrhi::ShaderType stages, uint32_t operations )
+{
+    constexpr uint32_t required = VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_ARITHMETIC;
+    return ( stages & nvrhi::ShaderType::Compute ) != nvrhi::ShaderType::None && ( operations & required ) == required;
+}
+
+UTEST_F( Compute, SubgroupRequirements )
+{
+    EXPECT_TRUE( SupportsWaveMin( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_ARITHMETIC ) );
+    EXPECT_FALSE( SupportsWaveMin( nvrhi::ShaderType::Pixel, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_ARITHMETIC ) );
+    EXPECT_FALSE( SupportsWaveMin( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC ) );
+    EXPECT_FALSE( SupportsWaveMin( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_ARITHMETIC ) );
+}
+
+UTEST_F( Compute, SubgroupReduction )
+{
+    if ( g_vhInit.nullMode ) { UTEST_SKIP( "GPU required" ); }
+    vhFlush();
+    const int32_t startErrors = g_vhErrorCounter.load();
+    const bool wave = SupportsWaveMin( g_vhDeviceInfo.subgroupStages, g_vhDeviceInfo.subgroupOperations );
+    const char* src = R"(
+        StructuredBuffer<uint> g_In : register(t0, VRHI_STAGE_SPACE);
+        RWStructuredBuffer<uint> g_Out : register(u0, VRHI_STAGE_SPACE);
+        #if USE_WAVE
+        groupshared uint groupMin;
+        #else
+        groupshared uint values[128];
+        #endif
+
+        [numthreads(128, 1, 1)]
+        void main(uint3 group : SV_GroupID, uint i : SV_GroupIndex)
+        {
+            uint base = group.x * 129;
+            uint count = g_In[base];
+            uint value = g_In[base + 1 + i];
+            #if USE_WAVE
+            if (i == 0) groupMin = 0xffffffffu;
+            GroupMemoryBarrierWithGroupSync();
+            if (i < count)
+            {
+                uint partial = WaveActiveMin(value);
+                if (WaveIsFirstLane()) InterlockedMin(groupMin, partial);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (i == 0) g_Out[2 * group.x + 2] = groupMin;
+            #else
+            values[i] = i < count ? value : 0xffffffffu;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint stride = 64; stride > 0; stride >>= 1)
+            {
+                if (i < stride) values[i] = min(values[i], values[i + stride]);
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (i == 0) g_Out[2 * group.x + 1] = values[0];
+            #endif
+        }
+    )";
+
+    const char* names[] = { "CS_SharedMin", "CS_WaveMin" };
+    std::vector< uint32_t > spirv[2];
+    const int variants = wave ? 2 : 1;
+    for ( int i = 0; i < variants; i++ )
+    {
+        std::string err;
+        bool ok = vhCompileShader( names[i], src, VRHI_SHADER_STAGE_COMPUTE | VRHI_SHADER_SM_6_0, spirv[i], "main", { i ? "USE_WAVE=1" : "USE_WAVE=0" }, {}, &err );
+        if ( !ok ) { UTEST_PRINTF( "%s compile error: %s\n", names[i], err.c_str() ); }
+        ASSERT_TRUE( ok );
+    }
+
+    constexpr uint32_t counts[] = { 1, 31, 65, 127, 128 };
+    constexpr uint32_t groups = std::size( counts );
+    constexpr uint32_t sentinel = 0x5A5A5A5Au;
+    constexpr uint32_t rowSize = 1 + 128; // Active count followed by one value per thread
+    uint32_t expected[groups];
+    vhMem* input = vhAllocMem( groups * rowSize * sizeof( uint32_t ) );
+    for ( uint32_t g = 0; g < groups; g++ )
+    {
+        uint32_t* row = reinterpret_cast<uint32_t*>( input->data() ) + g * rowSize;
+        row[0] = counts[g];
+        // Inactive lanes have zeroes. The last active lane has the only minimum.
+        for ( uint32_t i = 0; i < counts[g]; i++ ) row[i + 1] = 1000 + i;
+        row[counts[g]] = 17 + g;
+        expected[g] = *std::min_element( row + 1, row + 1 + counts[g] );
+    }
+
+    vhMem* output = vhAllocMem( ( 2 * groups + 2 ) * sizeof( uint32_t ) );
+    std::fill_n( reinterpret_cast<uint32_t*>( output->data() ), 2 * groups + 2, sentinel );
+    vhBuffer in = vhAllocBuffer();
+    vhBuffer out = vhAllocBuffer();
+    vhCreateStorageStructuredBuffer( in, "MinInput", input, input->size(), sizeof( uint32_t ), VRHI_BUFFER_COMPUTE_READ );
+    vhCreateStorageStructuredBuffer( out, "MinOutput", output, output->size(), sizeof( uint32_t ) );
+
+    // Each shader writes its own word so a stale binding leaves the other word untouched.
+    const vhStateId sid = 8004;
+    vhState state = g_state0;
+    state.SetBuffer( 0, { .name = "g_In", .buffer = in } );
+    state.SetBuffer( 1, { .name = "g_Out", .buffer = out, .computeUAV = true } );
+    vhShader cs[2];
+    for ( int i = 0; i < variants; i++ )
+    {
+        cs[i] = vhAllocShader();
+        vhCreateShader( cs[i], names[i], VRHI_SHADER_STAGE_COMPUTE, spirv[i], "main" );
+        state.SetProgram( vhCreateComputeProgram( cs[i] ) );
+        vhSetState( sid, state );
+        vhDispatch( sid, { groups, 1, 1 } );
+    }
+
+    vhMem rd;
+    vhReadBufferSlow( out, 0, 0, &rd );
+    vhSetState( sid, g_state0, VRHI_DIRTY_ALL );
+    for ( int i = 0; i < variants; i++ ) vhDestroyShader( cs[i] );
+    vhDestroyBuffer( in );
+    vhDestroyBuffer( out );
+    vhFinish();
+
+    EXPECT_EQ( startErrors, g_vhErrorCounter.load() );
+    ASSERT_EQ( rd.size(), ( 2 * groups + 2 ) * sizeof( uint32_t ) );
+    const uint32_t* results = reinterpret_cast<const uint32_t*>( rd.data() );
+    EXPECT_EQ( results[0], sentinel );
+    EXPECT_EQ( results[2 * groups + 1], sentinel );
+    for ( uint32_t g = 0; g < groups; g++ )
+    {
+        EXPECT_EQ( results[2 * g + 1], expected[g] );
+        EXPECT_EQ( results[2 * g + 2], wave ? expected[g] : sentinel );
+    }
+}
+
 UTEST_F( Compute, WorkgroupSizeVariations )
 {
     if ( g_vhInit.nullMode )

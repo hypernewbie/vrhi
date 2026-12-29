@@ -712,6 +712,101 @@ UTEST( Device, HashingReflectionMembers )
     EXPECT_NE( hash7, 0u );
 }
 
+UTEST( Device, SubgroupMasks )
+{
+    VkPhysicalDeviceSubgroupProperties props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    nvrhi::ShaderType stages = nvrhi::ShaderType::None;
+    uint32_t operations = 0;
+    auto Check = [&]( nvrhi::ShaderType expectedStages, uint32_t expectedOperations )
+    {
+        vhGetSubgroupSupport( props, stages, operations );
+        EXPECT_EQ( stages, expectedStages );
+        EXPECT_EQ( operations, expectedOperations );
+    };
+
+    props.subgroupSize = 8;
+    props.supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT;
+    Check( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_VOTE );
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+    Check( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_BALLOT );
+
+    props.subgroupSize = 32;
+    props.supportedStages = VK_SHADER_STAGE_FRAGMENT_BIT;
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+    Check( nvrhi::ShaderType::Pixel, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_SHUFFLE );
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+    Check( nvrhi::ShaderType::Pixel, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_SHUFFLE_RELATIVE );
+
+    props.subgroupSize = 64;
+    props.supportedStages |= VK_SHADER_STAGE_VERTEX_BIT;
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+    Check( nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel, VRHI_SUBGROUP_BASIC );
+    props.quadOperationsInAllStages = VK_TRUE;
+    Check( nvrhi::ShaderType::Vertex | nvrhi::ShaderType::Pixel, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_QUAD );
+    props.quadOperationsInAllStages = VK_FALSE;
+    props.supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    Check( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_QUAD );
+
+    props.supportedStages |= VK_SHADER_STAGE_GEOMETRY_BIT | 0x80000000u;
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_CLUSTERED_BIT | 0x80000000u;
+    Check( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC | VRHI_SUBGROUP_ARITHMETIC );
+    props.supportedStages = 0x80000000u;
+    Check( nvrhi::ShaderType::None, 0 );
+    props.supportedStages = 0;
+    Check( nvrhi::ShaderType::None, 0 );
+    props.supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    props.supportedOperations = VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    Check( nvrhi::ShaderType::None, 0 );
+    props.supportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+    Check( nvrhi::ShaderType::Compute, VRHI_SUBGROUP_BASIC );
+    props.subgroupSize = 0;
+    Check( nvrhi::ShaderType::None, 0 );
+}
+
+UTEST( Device, SubgroupSupport )
+{
+    TestEnsureShutdown();
+    vhInit( g_testInitQuiet );
+    const auto& info = g_vhDeviceInfo;
+    if ( !g_vhInit.nullMode && !g_vhInit.useMetal )
+    {
+        VkPhysicalDeviceSubgroupProperties subgroup = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+        VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        props.pNext = &subgroup;
+        {
+            vhNativeDeviceLock lock;
+            vkGetPhysicalDeviceProperties2( vhGetVkPhysicalDevice(), &props );
+        }
+
+        nvrhi::WaveLaneCountMinMaxFeatureInfo lanes = {};
+        EXPECT_EQ( vhQueryFeatureSupport( nvrhi::Feature::WaveLaneCountMinMax, &lanes, sizeof( lanes ) ), subgroup.subgroupSize != 0 );
+        EXPECT_EQ( lanes.minWaveLaneCount, subgroup.subgroupSize );
+        EXPECT_EQ( lanes.maxWaveLaneCount, subgroup.subgroupSize );
+
+        nvrhi::ShaderType stages;
+        uint32_t operations;
+        vhGetSubgroupSupport( subgroup, stages, operations );
+        EXPECT_EQ( info.subgroupStages, stages );
+        EXPECT_EQ( info.subgroupOperations, operations );
+    }
+    else
+    {
+        EXPECT_EQ( info.subgroupStages, nvrhi::ShaderType::None );
+        EXPECT_EQ( info.subgroupOperations, 0u );
+    }
+    vhShutdown( g_testInitQuiet );
+    EXPECT_EQ( info.subgroupStages, nvrhi::ShaderType::None );
+    EXPECT_EQ( info.subgroupOperations, 0u );
+
+    g_vhInit.nullMode = true;
+    vhInit( g_testInitQuiet );
+    EXPECT_EQ( info.subgroupStages, nvrhi::ShaderType::None );
+    EXPECT_EQ( info.subgroupOperations, 0u );
+    vhShutdown( g_testInitQuiet );
+    g_vhInit = g_testInitDefaults;
+}
+
 UTEST( Device, QueryFeatureSupport )
 {
     if ( g_vhInit.nullMode )
