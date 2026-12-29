@@ -84,6 +84,7 @@ static void vhResetGraphicsState( nvrhi::GraphicsState& state )
     state.indexBuffer = nvrhi::IndexBufferBinding{};
     state.indirectParams = nullptr;
     state.indirectCountBuffer = nullptr;
+    state.colorAttachmentActions = nvrhi::ColorAttachmentActions{};
 }
 
 static void vhResetComputePipelineDesc( nvrhi::ComputePipelineDesc& desc )
@@ -2028,6 +2029,18 @@ void vhCmdBackendState::BE_Submit( vhState& state, vhStateId stateId, vhBackendS
     }
 
     s_submitGState.setPipeline( pso.Get() );
+    if ( flags & VRHI_DRAW_COLOR_ACTION_MASK )
+    {
+        auto& actions = s_submitGState.colorAttachmentActions;
+        if ( flags & VRHI_DRAW_CLEAR_COLOR_LOAD )
+        {
+            actions.load = nvrhi::ColorAttachmentLoadAction::Clear;
+            actions.clearColor = nvrhi::Color( state.clearColor.r, state.clearColor.g, state.clearColor.b, state.clearColor.a );
+        }
+        else if ( flags & VRHI_DRAW_DISCARD_COLOR_LOAD )
+            actions.load = nvrhi::ColorAttachmentLoadAction::Discard;
+        actions.discardStore = ( flags & VRHI_DRAW_DISCARD_COLOR_STORE ) != 0;
+    }
     {
         VRHI_PROFILE_SCOPE( "BE_Submit_StateSetup" );
         if ( !BE_PreSubmitCommon_State( state, stateId, shaders, shaderCount, nullptr, &s_submitGState, nullptr, nullptr, fb ) )
@@ -2043,18 +2056,13 @@ void vhCmdBackendState::BE_Submit( vhState& state, vhStateId stateId, vhBackendS
         // Always re-bind graphics state; the cmdlist pointer is persistent across flushes.
         cmdlist->setGraphicsState( s_submitGState );
 
-        if ( ( state.dirty & VRHI_DIRTY_PUSH_CONSTANTS ) || ( state.dirty & VRHI_DIRTY_WORLD ) )
+        // A clean state ID still needs push constants after a list reopen or pipeline switch.
+        for ( int i = 0; i < shaderCount; ++i )
         {
-            vhProfile( "BE_Submit_PushConstants", true );
-            for ( int i = 0; i < shaderCount; ++i )
-            {
-                if ( !shaders[i]->pushConstants.empty() )
-                {
-                    vhSetPushConstant_DeviceStateLocked( cmdlist, state, vhPushConstantSize( shaders[i]->pushConstants ) );
-                    break;
-                }
-            }
-            vhProfile( "BE_Submit_PushConstants", false );
+            if ( shaders[i]->pushConstants.empty() ) continue;
+            VRHI_PROFILE_SCOPE( "BE_Submit_PushConstants" );
+            vhSetPushConstant_DeviceStateLocked( cmdlist, state, vhPushConstantSize( shaders[i]->pushConstants ) );
+            break;
         }
         state.dirty = 0;
 
@@ -4939,13 +4947,65 @@ void vhCmdBackendState::Handle_vhDrawCommonInternal( VIDL_vhDrawCommonInternal* 
 {
     BE_CmdRAII cmdRAII( cmd );
 
+    const bool explicitActions = ( cmd->flags & VRHI_DRAW_COLOR_ACTION_MASK ) != 0;
     auto itState = backendStates.find( cmd->state );
-    if ( itState == backendStates.end() )
+    if ( itState == backendStates.end() || ( explicitActions && cmd->state == VRHI_INVALID_HANDLE ) )
     {
-        if ( g_vhInit.errorOnSkippedDraw ) VRHI_ERR( "Draw with invalid state ID %llu\n", cmd->state );
+        if ( explicitActions || g_vhInit.errorOnSkippedDraw ) VRHI_ERR( "Draw with invalid state ID %llu\n", cmd->state );
         return;
     }
     vhState& state = itState->second;
+
+    if ( explicitActions )
+    {
+        if ( !vhValidDrawColorActions( cmd->flags ) || cmd->vertexCount == 0 || cmd->instanceCount == 0 )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment actions require a non-empty direct draw and compatible flags\n" );
+            return;
+        }
+        if ( state.colourAttachment.size() > g_vhDeviceInfo.maxColorAttachments )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment count exceeds the device limit\n" );
+            return;
+        }
+        if ( state.colourAttachment.size() != 1 || state.depthAttachment.texture != VRHI_INVALID_HANDLE ||
+             state.shadingRateImage != VRHI_INVALID_HANDLE )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment actions require one colour attachment at slot zero and no other attachments\n" );
+            return;
+        }
+
+        const auto& rt = state.colourAttachment[0];
+        auto it = backendTextures.find( rt.texture );
+        if ( rt.texture == VRHI_INVALID_HANDLE || it == backendTextures.end() || !it->second->handle || rt.readOnly )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment actions require a valid writable colour attachment\n" );
+            return;
+        }
+
+        const auto& desc = it->second->handle->getDesc();
+        if ( !desc.isRenderTarget || ( desc.isVirtual && !it->second->heap ) || desc.sampleCount != 1 ||
+             desc.dimension == nvrhi::TextureDimension::Texture3D || rt.arrayLayer >= desc.arraySize || rt.mipLevel >= desc.mipLevels )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment actions require one valid single-sample colour slice\n" );
+            return;
+        }
+
+        const nvrhi::Format format = desc.format;
+        if ( format <= nvrhi::Format::UNKNOWN || format >= nvrhi::Format::COUNT ||
+             ( rt.formatOverride != nvrhi::Format::UNKNOWN && rt.formatOverride != format ) )
+        {
+            VRHI_ERR( "vhDraw(): Unsupported colour attachment format for explicit actions\n" );
+            return;
+        }
+        const auto& formatInfo = nvrhi::getFormatInfo( format );
+        if ( ( formatInfo.kind != nvrhi::FormatKind::Float && formatInfo.kind != nvrhi::FormatKind::Normalized ) || formatInfo.blockSize != 1 ||
+             ( ( cmd->flags & VRHI_DRAW_CLEAR_COLOR_LOAD ) && ( state.clearFlags & VRHI_CLEAR_UINT ) ) )
+        {
+            VRHI_ERR( "vhDraw(): Colour attachment actions require a float-compatible colour format and clear value\n" );
+            return;
+        }
+    }
 
     s_shaders.clear();
 

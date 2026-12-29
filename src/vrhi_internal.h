@@ -238,6 +238,14 @@ extern std::atomic<bool> g_vhCmdThreadReady;
 extern std::vector< std::vector<uint8_t>* > g_vhMemList;
 extern uint64_t g_vhCmdListTransferSizeHeuristic;
 
+constexpr uint32_t VRHI_DRAW_COLOR_ACTION_MASK = VRHI_DRAW_DISCARD_COLOR_LOAD | VRHI_DRAW_CLEAR_COLOR_LOAD | VRHI_DRAW_DISCARD_COLOR_STORE;
+
+inline bool vhValidDrawColorActions( uint32_t flags )
+{
+    constexpr uint32_t loadMask = VRHI_DRAW_DISCARD_COLOR_LOAD | VRHI_DRAW_CLEAR_COLOR_LOAD;
+    return !( flags & ~VRHI_DRAW_COLOR_ACTION_MASK ) && ( flags & loadMask ) != loadMask;
+}
+
 // Backend State
 class vhCmdBackendState;
 extern vhCmdBackendState g_vhCmdBackendState;

@@ -35,6 +35,7 @@
 extern bool g_testInit;
 extern bool g_testInitQuiet;
 extern std::atomic<int32_t> g_vhErrorCounter;
+extern std::atomic<uint64_t> g_vhDrawCallsAccumulator;
 
 struct State {};
 
@@ -93,6 +94,56 @@ UTEST( Translate, VertexAttributeInstanced )
     EXPECT_EQ( attr.offset, 64 );
     EXPECT_EQ( attr.elementStride, 0 ); // Default
     EXPECT_TRUE( attr.isInstanced ); // Was always FALSE before fix
+}
+
+UTEST( State, DrawColorActionFlags )
+{
+    TestEnsureShutdown();
+    g_vhCmdArena.Init();
+    TestLogCapture log;
+    const auto drawsBefore = g_vhDrawCallsAccumulator.load();
+
+    auto fnCheckDraw = [&]( uint32_t flags )
+    {
+        void* queued = nullptr;
+        ASSERT_TRUE( g_vhCmds.try_dequeue( queued ) );
+        const auto* cmd = static_cast< VIDL_vhDrawCommonInternal* >( queued );
+        EXPECT_EQ( cmd->MAGIC, VIDL_vhDrawCommonInternal::kMagic );
+        EXPECT_EQ( cmd->flags, flags );
+        EXPECT_EQ( cmd->state, vhStateId( 42 ) );
+        EXPECT_EQ( cmd->vertexCount, 3u );
+        EXPECT_EQ( cmd->instanceCount, 5u );
+        EXPECT_EQ( cmd->startVertexLocation, 1u );
+        EXPECT_EQ( cmd->startIndexLocation, 0u );
+        EXPECT_EQ( cmd->startInstanceLocation, 2u );
+        EXPECT_EQ( cmd->drawCount, 0u );
+        vhCmdRelease( cmd );
+    };
+
+    vhDraw( 42, 3, 5, 1, 2 );
+    fnCheckDraw( 0 );
+    vhDraw( 42, 3, 5, 1, 2, 0 );
+    fnCheckDraw( 0 );
+    const uint32_t actions = VRHI_DRAW_CLEAR_COLOR_LOAD | VRHI_DRAW_DISCARD_COLOR_STORE;
+    vhDraw( 42, 3, 5, 1, 2, actions );
+    fnCheckDraw( actions );
+
+    const uint32_t invalid[] = {
+        VRHI_DRAW_CLEAR_COLOR_LOAD | VRHI_DRAW_DISCARD_COLOR_LOAD,
+        VRHI_DRAW_INDEXED, VRHI_DRAW_INDIRECT, VRHI_DRAW_INDIRECT_COUNT,
+        VRHI_DRAW_CLEAR_COLOR_LOAD | VRHI_DRAW_INDEXED, 1u << 31
+    };
+    for ( uint32_t flags : invalid ) vhDraw( 42, 3, 5, 1, 2, flags );
+
+    void* queued = nullptr;
+    while ( g_vhCmds.try_dequeue( queued ) )
+    {
+        EXPECT_TRUE_MSG( false, "Rejected draw was enqueued" );
+        vhCmdRelease( static_cast< VIDL_vhDrawCommonInternal* >( queued ) );
+    }
+    EXPECT_EQ( log.ErrorCount(), ( int ) std::size( invalid ) );
+    EXPECT_EQ( g_vhDrawCallsAccumulator.load() - drawsBefore, 15u );
+    g_vhCmdArena.Shutdown();
 }
 
 UTEST_F( State, MultipleSlots )

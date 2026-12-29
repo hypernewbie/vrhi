@@ -47,6 +47,31 @@ UTEST( NullDevice, InitShutdown )
     g_vhInit = g_testInitDefaults;
 }
 
+UTEST( NullDevice, RejectsColorAttachmentActions )
+{
+    TestEnsureShutdown();
+    g_vhInit = vhInitData{};
+    g_vhInit.nullMode = true;
+    vhInit( true );
+
+    {
+        TestLogCapture log;
+        vhTexture rt = vhAllocTexture();
+        vhCreateTexture2D( rt, "NullTarget", { 4, 4 }, 1, nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_RT );
+        vhState state;
+        state.SetColourAttachment( 0, rt );
+        vhSetState( 0, state.DirtyAll() );
+        vhDraw( 0, 3, 1, 0, 0, VRHI_DRAW_CLEAR_COLOR_LOAD );
+        vhDestroyTexture( rt );
+        vhFinish();
+        EXPECT_EQ( log.ErrorCount(), 1 );
+        EXPECT_TRUE( log.Contains( "Colour attachment count exceeds the device limit" ) );
+    }
+
+    vhShutdown( true );
+    g_vhInit = g_testInitDefaults;
+}
+
 UTEST( NullDevice, ResourceCreation )
 {
     TestEnsureShutdown();

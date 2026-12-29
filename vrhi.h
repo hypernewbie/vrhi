@@ -746,6 +746,9 @@ constexpr uint64_t VRHI_DIRTY_ALL              = 0xFFFFFFFFFFFFFFFF;
 constexpr uint32_t VRHI_DRAW_INDEXED  = ( 1u << 0 );
 constexpr uint32_t VRHI_DRAW_INDIRECT = ( 1u << 1 );
 constexpr uint32_t VRHI_DRAW_INDIRECT_COUNT = ( 1u << 2 );
+constexpr uint32_t VRHI_DRAW_DISCARD_COLOR_LOAD  = ( 1u << 3 );
+constexpr uint32_t VRHI_DRAW_CLEAR_COLOR_LOAD    = ( 1u << 4 );
+constexpr uint32_t VRHI_DRAW_DISCARD_COLOR_STORE = ( 1u << 5 );
 
 // Legacy blend macros overlap other state flags. Use vhState::SetBlendTarget instead.
 #define VRHI_STATE_BLEND_FUNC_RT_x(_src, _dst) (0         \
@@ -2901,6 +2904,16 @@ void vhDispatchIndirect( vhStateId stateID, vhBuffer indirectBuffer, uint64_t by
 // `startVertexLocation` is the first vertex to draw (default 0).
 // `startInstanceLocation` is the first instance to draw (default 0).
 void vhDraw( vhStateId state, uint32_t vertexCount, uint32_t instanceCount = 1, uint32_t startVertexLocation = 0, uint32_t startInstanceLocation = 0 );
+
+// `flags` selects colour attachment actions for this draw only. Zero uses LOAD and STORE.
+// Explicit actions require one writable, single-sample colour slice within the device limit.
+// Use a float or normalised texture format without reinterpretation. Volume textures and
+// depth, stencil, and shading rate attachments are not supported.
+// CLEAR_COLOR_LOAD uses the state's float clear colour and cannot be combined with DISCARD_COLOR_LOAD.
+// DISCARD_COLOR_LOAD requires writing each pixel before reading its contents, including for blending.
+// DISCARD_COLOR_STORE leaves the entire slice undefined. No later command may depend on its contents.
+// A rejected draw does not clear the attachment. Use vhClear for a clear without a draw.
+void vhDraw( vhStateId state, uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation, uint32_t flags );
 
 // Draws indexed primitives.
 //
