@@ -65,7 +65,7 @@ namespace nvrhi
 {
     // Version of the public API provided by NVRHI.
     // Increment this when any changes to the API are made.
-    static constexpr uint32_t c_HeaderVersion = 29;
+    static constexpr uint32_t c_HeaderVersion = 30; // [UAA]
 
     // Verifies that the version of the implementation matches the version of the header.
     // Returns true if they match. Use this when initializing apps using NVRHI as a shared library.
@@ -2786,6 +2786,24 @@ namespace nvrhi
     typedef static_vector<IBindingSet*, c_MaxBindingLayouts> BindingSetVector;
 
 
+    // [UAA] - START
+    enum class ColorAttachmentLoadAction : uint8_t
+    {
+        Load,
+        Clear,
+        Discard
+    };
+
+    struct ColorAttachmentActions
+    {
+        ColorAttachmentLoadAction load = ColorAttachmentLoadAction::Load;
+        bool discardStore = false;
+        Color clearColor{};
+
+        constexpr bool isExplicit() const { return load != ColorAttachmentLoadAction::Load || discardStore; }
+    };
+    // [UAA] - END
+
     struct GraphicsState
     {
         IGraphicsPipeline* pipeline = nullptr;
@@ -2802,6 +2820,9 @@ namespace nvrhi
 
         IBuffer* indirectParams = nullptr;
         IBuffer* indirectCountBuffer = nullptr;
+
+        // [UAA] Vulkan/Metal: rebind graphics state after a draw with explicit actions.
+        ColorAttachmentActions colorAttachmentActions;
 
         GraphicsState& setPipeline(IGraphicsPipeline* value) { pipeline = value; return *this; }
         GraphicsState& setFramebuffer(IFramebuffer* value) { framebuffer = value; return *this; }
