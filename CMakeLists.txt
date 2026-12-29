@@ -367,6 +367,7 @@ endif()
      src/vrhi_null.h
      src/vrhi_internal.cpp
      src/vrhi_backend.cpp
+     src/vrhi_readback.cpp
      src/vrhi_device.cpp
      src/vrhi_texture.cpp
      src/vrhi_buffer.cpp

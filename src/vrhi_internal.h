@@ -156,6 +156,9 @@ struct vhArenaUniformValue
 #define VRHI_MAX_FRAMES_INFLIGHT 3
 #define VRHI_CBUF_ALIGN 256
 
+// Source offset and size alignment the async readback copy path supports.
+#define VRHI_READBACK_COPY_ALIGN 4
+
 // Internal Vulkan State
 extern VkInstance g_vulkanInstance;
 extern VkPhysicalDevice g_vulkanPhysicalDevice;
@@ -249,6 +252,7 @@ void vhBackendQueryShaderInfo( vhShader shader, glm::uvec3* outGroupSize, std::v
 nvrhi::ShaderHandle vhBackendQueryShaderHandle( vhShader shader );
 bool vhBackendQueryState( vhStateId id, vhState& outState );
 float vhBackendQueryTimer( vhTimerID timerID );
+bool vhBackendQueryReadback( vhReadbackID id, vhMem& outData );
 nvrhi::rt::AccelStructHandle vhBackendQueryAccelStructHandle( vhAccelStruct as );
 nvrhi::DescriptorTableHandle vhBackendQueryDescriptorTableHandle( vhDescriptorTable table );
 nvrhi::BindingLayoutHandle vhBackendQueryDescriptorTableLayoutHandle( vhDescriptorTable table );
@@ -627,6 +631,8 @@ bool vhVerifyTextureSamples( const nvrhi::TextureDesc& desc, const vhMem* data )
 bool vhVerifyTextureMemoryBinding( const nvrhi::TextureDesc& desc, glm::u64vec2 requirements, uint64_t offset, uint64_t capacity );
 bool vhVerifyTextureMemoryOverlap( const nvrhi::TextureDesc& desc, glm::u64vec2 range, const nvrhi::TextureDesc& otherDesc, glm::u64vec2 otherRange );
 bool vhVerifyTextureAliasState( const nvrhi::TextureDesc& desc, nvrhi::ResourceStates state );
+bool vhVerifyReadbackTexture( const nvrhi::TextureDesc& desc, const std::vector< vhTextureMipInfo >& mipInfo, int mip, int layer, glm::ivec2 offset, glm::ivec2 extent, const char* debugName );
+bool vhVerifyReadbackBuffer( const nvrhi::BufferDesc& desc, uint64_t offset, uint64_t size, uint64_t& outSize, const char* debugName );
 bool vhBindTextureMemory_DeviceStateLocked( nvrhi::ITexture* texture, nvrhi::IHeap* heap, uint64_t offset );
 void vhActivateTextureAlias_DeviceStateLocked( nvrhi::ICommandList* cmdList, nvrhi::ITexture* texture, nvrhi::ResourceStates state );
 void vhReleaseTextureIDs( const std::vector< vhTexture >& textures );

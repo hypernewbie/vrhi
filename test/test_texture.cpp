@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -2302,4 +2304,153 @@ UTEST_F( Texture, Upload_NonzeroMipAndLayerTogether )
     vhDestroyTexture( tex );
     vhFinish();
     EXPECT_EQ( g_vhErrorCounter.load(), startErrors );
+}
+
+// Polls a readback ticket until the backend thread and the GPU have caught up with it.
+static bool PollTextureReadback( vhReadbackID id, vhMem& outData )
+{
+    for ( int attempt = 0; attempt < 20000; attempt++ )
+    {
+        if ( vhGetReadback( id, outData ) ) return true;
+        std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+    }
+    return false;
+}
+
+// Async readback of an odd-width mip of layer two: interior rectangle, last pixel and a row whose
+// packed bytes are narrower than the staging pitch.
+UTEST_F( Texture, AsyncReadbackRegions )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Texture readback requires GPU in Null RHI mode" );
+
+    TestLogCapture logs;
+    const int32_t startErrors = g_vhErrorCounter.load();
+
+    // Mip 1 of a 30x30 base is 15x15, so an R8 row is an odd number of packed bytes.
+    const glm::ivec2 mipDimensions( 15, 15 );
+    auto pattern = []( int x, int y ) { return uint8_t( ( x * 7 + y * 13 + 5 ) & 0xFF ); };
+
+    vhTexture tex = vhAllocTexture();
+    vhCreateTexture2DArray( tex, "AsyncReadbackTex", { 30, 30 }, 3, 3, nvrhi::Format::R8_UNORM );
+    vhFlush( true );
+
+    vhMem* data = vhAllocMem( ( uint64_t ) ( mipDimensions.x * mipDimensions.y ) );
+    for ( int y = 0; y < mipDimensions.y; y++ )
+        for ( int x = 0; x < mipDimensions.x; x++ )
+            ( *data )[y * mipDimensions.x + x] = pattern( x, y );
+    vhUpdateTexture( tex, 1, 2, 1, 1, data );
+    vhFinish();
+
+    struct Case { glm::ivec2 offset; glm::ivec2 extent; };
+    const Case cases[] = {
+        { { 2, 3 }, { 5, 4 } },   // interior rectangle
+        { { 14, 14 }, { 1, 1 } }, // last pixel
+        { { 0, 7 }, { 15, 1 } },  // padded row: 15 packed bytes under a wider staging pitch
+        { { 0, 7 }, { 15, 3 } },  // padded rows: the second row must start at the packed offset
+        { { 0, 0 }, { 15, 15 } }  // whole mip
+    };
+
+    vhReadbackID ticket = 4100;
+    for ( const auto& test : cases )
+    {
+        vhReadTextureAsync( ticket, tex, 1, 2, test.offset, test.extent );
+        vhMem result;
+        ASSERT_TRUE( PollTextureReadback( ticket, result ) );
+        ASSERT_EQ( result.size(), size_t( test.extent.x * test.extent.y ) );
+        for ( int y = 0; y < test.extent.y; y++ )
+            for ( int x = 0; x < test.extent.x; x++ )
+                EXPECT_EQ( result[y * test.extent.x + x], pattern( test.offset.x + x, test.offset.y + y ) );
+
+        // A result is consumed exactly once.
+        vhMem sentinel = { 0xAB };
+        EXPECT_FALSE( vhGetReadback( ticket, sentinel ) );
+        EXPECT_EQ( sentinel.size(), size_t( 1 ) );
+        ticket++;
+    }
+
+    vhDestroyTexture( tex );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+    EXPECT_EQ( g_vhErrorCounter.load(), startErrors );
+}
+
+// Invalid regions must fail terminally without recording a copy.
+UTEST_F( Texture, AsyncReadbackRejectsInvalidRegions )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Texture readback requires GPU in Null RHI mode" );
+
+    TestLogCapture logs;
+    vhTexture tex = vhAllocTexture();
+    vhCreateTexture2DArray( tex, "AsyncReadbackReject", { 30, 30 }, 3, 3, nvrhi::Format::R8_UNORM );
+    vhFlush( true );
+
+    struct Case { const char* error; int mip; int layer; glm::ivec2 offset; glm::ivec2 extent; };
+    const Case cases[] = {
+        { "Invalid offset", 1, 2, { -1, 0 }, { 4, 4 } },
+        { "exceeds mip dimensions", 1, 2, { 0, 0 }, { INT_MAX, 1 } },
+        { "mip 99 out of range", 99, 2, { 0, 0 }, { 4, 4 } },
+        { "layer 9 out of range", 1, 9, { 0, 0 }, { 4, 4 } },
+        { "Invalid extent", 1, 2, { 0, 0 }, { 0, 4 } }
+    };
+
+    vhReadbackID ticket = 4200;
+    for ( const auto& test : cases )
+    {
+        logs.Clear();
+        vhReadTextureAsync( ticket, tex, test.mip, test.layer, test.offset, test.extent );
+        vhMem result = { 0xAB };
+        ASSERT_TRUE( PollTextureReadback( ticket, result ) );
+        EXPECT_TRUE( result.empty() );
+        EXPECT_EQ( logs.ErrorCount(), 1 );
+        EXPECT_TRUE( logs.Contains( test.error ) );
+        ticket++;
+    }
+
+    logs.Clear();
+    vhDestroyTexture( tex );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+}
+
+// Depth, 3D and multisampled sources are outside the supported set.
+UTEST_F( Texture, AsyncReadbackRejectsUnsupportedSources )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Texture readback requires GPU in Null RHI mode" );
+
+    TestLogCapture logs;
+    vhTexture depth = vhAllocTexture();
+    vhCreateTexture2D( depth, "AsyncReadbackDepth", { 8, 8 }, 1, nvrhi::Format::D32, VRHI_TEXTURE_RT );
+    vhTexture volume = vhAllocTexture();
+    vhCreateTexture( volume, "AsyncReadbackVolume", nvrhi::TextureDimension::Texture3D, { 8, 8, 4 }, 1, 1, nvrhi::Format::R8_UNORM );
+    vhTexture msaa = vhAllocTexture();
+    vhCreateTexture2D( msaa, "AsyncReadbackMsaa", { 8, 8 }, 1, nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_RT, nullptr, 4 );
+    vhTexture unbound = vhAllocTexture();
+    vhCreateTexture2D( unbound, "AsyncReadbackUnbound", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_VIRTUAL );
+    vhFlush( true );
+
+    struct Case { const char* error; vhTexture texture; };
+    const Case cases[] = {
+        { "Depth/stencil textures are not supported", depth },
+        { "Only 2D textures and individual array layers", volume },
+        { "Cannot read a multisampled texture", msaa },
+        { "does not have bound heap memory", unbound }
+    };
+
+    vhReadbackID ticket = 4300;
+    for ( const auto& test : cases )
+    {
+        logs.Clear();
+        vhReadTextureAsync( ticket, test.texture, 0, 0, { 0, 0 }, { 4, 4 } );
+        vhMem result = { 0xAB };
+        ASSERT_TRUE( PollTextureReadback( ticket, result ) );
+        EXPECT_TRUE( result.empty() );
+        EXPECT_EQ( logs.ErrorCount(), 1 );
+        EXPECT_TRUE( logs.Contains( test.error ) );
+        ticket++;
+    }
+
+    logs.Clear();
+    for ( const auto& test : cases ) vhDestroyTexture( test.texture );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 0 );
 }

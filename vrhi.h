@@ -156,6 +156,7 @@ typedef uint32_t vhBuffer;
 typedef uint32_t vhShader;
 typedef uint32_t vhUniform;
 typedef uint64_t vhTimerID;
+typedef uint64_t vhReadbackID;
 typedef uint64_t vhSwapchainID;
 typedef std::vector< uint8_t > vhMem;
 typedef std::vector< vhShader > vhProgram;
@@ -1236,6 +1237,12 @@ void vhReadTextureSlow(
     vhMem* outData = nullptr
 );
 
+// Reads a rectangle from one mip and layer of an uncompressed, single-sample 2D colour texture.
+// The rectangle must fit inside the mip. Both dimensions must be greater than zero.
+// Use a new ID for each readback. Poll vhGetReadback() for the data.
+// VIDL_GENERATE
+void vhReadTextureAsync( vhReadbackID id, vhTexture texture, int mip, int layer, glm::ivec2 offset, glm::ivec2 extent );
+
 // Enqueues a command to blit (copy/resize/convert) a region between single-sample textures.
 //
 // `dst` and `src` are the destination and source texture handles.
@@ -1511,12 +1518,28 @@ void vhDestroyBuffer( vhBuffer buffer );
 // VIDL_GENERATE
 void vhReadBufferSlow( vhBuffer buffer, uint64_t offset, uint64_t size, vhMem* outData );
 
+// Reads `size` bytes starting at `offset`. Pass 0 for `size` to read to the end of the buffer.
+// The offset and number of bytes read must both be multiples of 4.
+// Use a new ID for each readback. Poll vhGetReadback() for the data.
+// VIDL_GENERATE
+void vhReadBufferAsync( vhReadbackID id, vhBuffer buffer, uint64_t offset, uint64_t size );
+
 // Returns buffer size in bytes. 
 // Options: outStride (structure stride), outFlags (usage flags).
 uint64_t vhGetBufferInfo( vhBuffer buffer, uint32_t* outStride = nullptr, uint64_t* outFlags = nullptr );
 
 // Returns the raw NVRHI handle (nvrhi::IBuffer*).
 nvrhi::BufferHandle vhGetBufferNvrhiHandle( vhBuffer buffer );
+
+// ------------ Async Readback ------------
+
+// Returns true once per readback. `outData` contains tightly packed bytes, or is empty if the read failed.
+// Returns false without changing `outData` if the read is pending or the ID is no longer in use.
+bool vhGetReadback( vhReadbackID id, vhMem& outData );
+
+// Cancels a readback. Stop polling this ID after calling vhDestroyReadback().
+// VIDL_GENERATE
+void vhDestroyReadback( vhReadbackID id );
 
 // ------------ Heap Management ------------
 

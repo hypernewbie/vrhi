@@ -230,6 +230,25 @@ public:
 #endif
     }
 
+    static size_t ReadbackCount()
+    {
+        std::lock_guard< std::mutex > lock( g_vhCmdBackendState.backendMutex );
+        return g_vhCmdBackendState.backendReadbacks.size();
+    }
+
+    static bool HasReadback( vhReadbackID id )
+    {
+        std::lock_guard< std::mutex > lock( g_vhCmdBackendState.backendMutex );
+        return g_vhCmdBackendState.backendReadbacks.find( id ) != g_vhCmdBackendState.backendReadbacks.end();
+    }
+
+    static bool ReadbackAbandoned( vhReadbackID id )
+    {
+        std::lock_guard< std::mutex > lock( g_vhCmdBackendState.backendMutex );
+        auto it = g_vhCmdBackendState.backendReadbacks.find( id );
+        return it != g_vhCmdBackendState.backendReadbacks.end() && it->second->abandoned;
+    }
+
 };
 
 
@@ -5324,4 +5343,469 @@ UTEST( Backend, GpuGate_EarlyReturnReleasesReaderAndProducer )
     EXPECT_TRUE( g_vhDevice->pollEventQuery( reader ) );
     vhFinish();
     EXPECT_EQ( g_vhErrorCounter.load(), errors );
+}
+
+// Polls a readback ticket until the backend thread and the GPU have caught up with it.
+static bool PollBackendReadback( vhReadbackID id, vhMem& outData )
+{
+    for ( int attempt = 0; attempt < 20000; attempt++ )
+    {
+        if ( vhGetReadback( id, outData ) ) return true;
+        std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+    }
+    return false;
+}
+
+// A closed GPU gate must hold the ticket pending: false polls, untouched sentinel bytes, and the
+// backend still runs past the request.
+UTEST( Backend, AsyncReadbackGateBlocksPoll )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Native GPU reader requires Vulkan" );
+    if ( !g_testInit ) { vhInit( g_testInitQuiet ); g_testInit = true; }
+    vhFinish();
+    const int32_t errors = g_vhErrorCounter.load();
+
+    vhTexture tex = vhAllocTexture();
+    vhMem* fill = vhAllocMem( std::vector< uint8_t >( 64, 0x5C ) );
+    vhCreateTexture2D( tex, "AsyncGate", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_NONE, fill );
+    vhFinish();
+
+    vhMem result;
+    {
+        vrhi_test::VhGpuGate gate( utest_result );
+        if ( !gate.Supported() )
+        {
+            vhDestroyTexture( tex );
+            vhFinish();
+            UTEST_SKIP( "Timeline semaphore unsupported" );
+        }
+        gate.WaitBefore();
+        vhReadTextureAsync( 6100, tex, 0, 0, { 0, 0 }, { 8, 8 } );
+        vhFlush( true );
+
+        // The backend has run past the request; the GPU has not.
+        EXPECT_TRUE( vhCmdBackendStateTest::HasReadback( 6100 ) );
+        EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 1 ) );
+
+        vhMem sentinel = { 0xAB, 0xCD };
+        EXPECT_FALSE( vhGetReadback( 6100, sentinel ) );
+        EXPECT_EQ( sentinel.size(), size_t( 2 ) );
+        EXPECT_EQ( sentinel[0], 0xAB );
+        EXPECT_EQ( sentinel[1], 0xCD );
+
+        gate.Release();
+        ASSERT_TRUE( PollBackendReadback( 6100, result ) );
+    }
+
+    ASSERT_EQ( result.size(), size_t( 64 ) );
+    for ( size_t i = 0; i < result.size(); i++ ) EXPECT_EQ( result[i], 0x5C );
+
+    // Exactly one result.
+    vhMem sentinel = { 0xAB };
+    EXPECT_FALSE( vhGetReadback( 6100, sentinel ) );
+    EXPECT_EQ( sentinel.size(), size_t( 1 ) );
+    EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 0 ) );
+
+    vhDestroyTexture( tex );
+    vhFinish();
+    EXPECT_EQ( g_vhErrorCounter.load(), errors );
+}
+
+// A destroyed source must stay alive until its copy retires, and an abandoned ticket must not leak.
+UTEST( Backend, AsyncReadbackRetainsSourceAndAbandons )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Native GPU reader requires Vulkan" );
+    if ( !g_testInit ) { vhInit( g_testInitQuiet ); g_testInit = true; }
+    vhFinish();
+    const int32_t errors = g_vhErrorCounter.load();
+
+    vhTexture tex = vhAllocTexture();
+    vhMem* fillA = vhAllocMem( std::vector< uint8_t >( 16, 0xA1 ) );
+    vhCreateTexture2D( tex, "AsyncRetain", { 4, 4 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_NONE, fillA );
+    vhFinish();
+
+    vhTexture reused = VRHI_INVALID_HANDLE;
+    vhMem result;
+    {
+        vrhi_test::VhGpuGate gate( utest_result );
+        if ( !gate.Supported() )
+        {
+            vhDestroyTexture( tex );
+            vhFinish();
+            UTEST_SKIP( "Timeline semaphore unsupported" );
+        }
+        gate.WaitBefore();
+
+        vhReadTextureAsync( 6200, tex, 0, 0, { 0, 0 }, { 4, 4 } );
+        vhDestroyTexture( tex );
+        reused = vhAllocTexture();
+        vhMem* fillB = vhAllocMem( std::vector< uint8_t >( 16, 0xB2 ) );
+        vhCreateTexture2D( reused, "AsyncReused", { 4, 4 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_NONE, fillB );
+        vhReadTextureAsync( 6201, reused, 0, 0, { 0, 0 }, { 4, 4 } );
+        vhDestroyReadback( 6201 );
+        vhFlush( true );
+
+        // The freed handle was recycled behind the in-flight copy.
+        EXPECT_EQ( reused, tex );
+        EXPECT_TRUE( vhCmdBackendStateTest::HasReadback( 6200 ) );
+        EXPECT_TRUE( vhCmdBackendStateTest::ReadbackAbandoned( 6201 ) );
+
+        gate.Release();
+        ASSERT_TRUE( PollBackendReadback( 6200, result ) );
+    }
+
+    // The first ticket still sees the original bytes, not the recycled handle.
+    ASSERT_EQ( result.size(), size_t( 16 ) );
+    for ( size_t i = 0; i < result.size(); i++ ) EXPECT_EQ( result[i], 0xA1 );
+
+    // The abandoned ticket never produces a result and is reaped at the flush point.
+    vhMem sentinel = { 0xAB };
+    EXPECT_FALSE( vhGetReadback( 6201, sentinel ) );
+    EXPECT_EQ( sentinel.size(), size_t( 1 ) );
+    vhFlush( true );
+    EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 0 ) );
+
+    vhDestroyTexture( reused );
+    vhFinish();
+    EXPECT_EQ( g_vhErrorCounter.load(), errors );
+}
+
+// A duplicate outstanding ID reports one error and leaves the original request intact.
+UTEST( Backend, AsyncReadbackDuplicateId )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Native GPU reader requires Vulkan" );
+    if ( !g_testInit ) { vhInit( g_testInitQuiet ); g_testInit = true; }
+    vhFinish();
+    const int32_t errors = g_vhErrorCounter.load();
+
+    vhTexture tex = vhAllocTexture();
+    vhMem* fill = vhAllocMem( std::vector< uint8_t >( 64, 0x3D ) );
+    vhCreateTexture2D( tex, "AsyncDuplicate", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_NONE, fill );
+    vhFinish();
+
+    vhReadTextureAsync( 6300, tex, 0, 0, { 0, 0 }, { 8, 8 } );
+    vhFlush( true );
+
+    TestLogCapture logs;
+    vhReadTextureAsync( 6300, tex, 0, 0, { 0, 0 }, { 2, 2 } );
+    vhFlush( true );
+    EXPECT_EQ( logs.ErrorCount(), 1 );
+    EXPECT_TRUE( logs.Contains( "already outstanding" ) );
+    EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 1 ) );
+    EXPECT_EQ( g_vhErrorCounter.load(), errors + 1 );
+
+    vhMem result;
+    ASSERT_TRUE( PollBackendReadback( 6300, result ) );
+    ASSERT_EQ( result.size(), size_t( 64 ) );
+    for ( size_t i = 0; i < result.size(); i++ ) EXPECT_EQ( result[i], 0x3D );
+
+    vhDestroyTexture( tex );
+    vhFinish();
+    EXPECT_EQ( g_vhErrorCounter.load(), errors + 1 );
+}
+
+// Null mode leaves a terminal failed ticket, and shutdown drains a pending one.
+UTEST( Backend, AsyncReadbackNullModeAndShutdown )
+{
+    TestEnsureShutdown();
+    g_vhInit = vhInitData{};
+    g_vhInit.nullMode = true;
+    vhInit( true );
+    vhFlush( true );
+
+    TestLogCapture logs;
+    vhTexture tex = vhAllocTexture();
+    vhCreateTexture2D( tex, "AsyncNull", { 4, 4 }, 1, nvrhi::Format::R8_UNORM );
+    vhFlush( true );
+
+    vhReadTextureAsync( 6400, tex, 0, 0, { 0, 0 }, { 4, 4 } );
+    vhFlush( true );
+    vhMem result = { 0xAB };
+    ASSERT_TRUE( vhGetReadback( 6400, result ) );
+    EXPECT_TRUE( result.empty() );
+    EXPECT_EQ( logs.ErrorCount(), 1 );
+    EXPECT_TRUE( logs.Contains( "Cannot read the mapped staging data" ) );
+
+    // A ticket that is never polled must not leak or hang shutdown.
+    vhReadTextureAsync( 6401, tex, 0, 0, { 0, 0 }, { 4, 4 } );
+    vhFlush( true );
+    vhShutdown( true );
+    g_vhInit = g_testInitDefaults;
+}
+
+// A queued copy must not be mapped or fenced before its own submission instance.
+UTEST( Backend, AsyncReadbackSubmissionAndEventOrder )
+{
+    TestEnsureShutdown();
+    g_vhInit = vhInitData{};
+    g_vhInit.nullMode = true;
+    vhInit( true );
+    vhFlush( true );
+
+    struct QueueDevice : vhNullDevice
+    {
+        std::vector< const char* > order;
+        std::vector< nvrhi::IEventQuery* > armed;
+        std::vector< nvrhi::IEventQuery* > completed;
+        std::vector< uint8_t > mapped;
+        int mapCalls = 0;
+        int unmapCalls = 0;
+        uint64_t instance = 0;
+
+        uint64_t executeCommandLists( nvrhi::ICommandList* const*, size_t, nvrhi::CommandQueue ) override
+        {
+            order.push_back( "submit" );
+            return ++instance;
+        }
+
+        void setEventQuery( nvrhi::IEventQuery* query, nvrhi::CommandQueue ) override
+        {
+            order.push_back( "event" );
+            armed.push_back( query );
+        }
+
+        bool pollEventQuery( nvrhi::IEventQuery* query ) override
+        {
+            return std::find( completed.begin(), completed.end(), query ) != completed.end();
+        }
+
+        void CompleteAll() { completed = armed; }
+
+        void* mapStagingTexture( nvrhi::IStagingTexture* tex, const nvrhi::TextureSlice&, nvrhi::CpuAccessMode, size_t* pRowPitch ) override
+        {
+            mapCalls++;
+            const nvrhi::TextureDesc& desc = tex->getDesc();
+            const size_t rowBytes = ( size_t ) desc.width * nvrhi::getFormatInfo( desc.format ).bytesPerBlock;
+            const size_t pitch = rowBytes + 16; // Padded so a rowPitch-sized copy cannot match.
+            mapped.assign( pitch * desc.height, 0 );
+            for ( uint32_t y = 0; y < desc.height; y++ )
+                for ( size_t c = 0; c < rowBytes; c++ )
+                    mapped[y * pitch + c] = uint8_t( ( y * 31 + c * 7 + 1 ) & 0xFF );
+            if ( pRowPitch ) *pRowPitch = pitch;
+            return mapped.data();
+        }
+
+        void unmapStagingTexture( nvrhi::IStagingTexture* ) override { unmapCalls++; }
+    };
+
+    auto originalDevice = g_vhDevice;
+    auto* device = new QueueDevice;
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhDevice = nvrhi::DeviceHandle::Create( device );
+    }
+    {
+        vhTexture tex = vhAllocTexture();
+        vhCreateTexture2D( tex, "AsyncOrder", { 4, 3 }, 1, nvrhi::Format::RGBA8_UNORM );
+        vhFlush( true );
+
+        vhReadTextureAsync( 6500, tex, 0, 0, { 0, 0 }, { 4, 3 } );
+        vhFlush( true );
+
+        // The event query is armed only after its own submission, and nothing is mapped yet.
+        ASSERT_EQ( device->order.size(), size_t( 2 ) );
+        EXPECT_STREQ( device->order[0], "submit" );
+        EXPECT_STREQ( device->order[1], "event" );
+        EXPECT_EQ( device->mapCalls, 0 );
+
+        vhMem sentinel = { 0xAB };
+        EXPECT_FALSE( vhGetReadback( 6500, sentinel ) );
+        EXPECT_EQ( sentinel.size(), size_t( 1 ) );
+        EXPECT_EQ( device->mapCalls, 0 );
+
+        device->CompleteAll();
+        vhMem result;
+        ASSERT_TRUE( vhGetReadback( 6500, result ) );
+        EXPECT_EQ( device->mapCalls, 1 );
+        EXPECT_EQ( device->unmapCalls, 1 );
+
+        // Tightly packed rows, copied out of the padded staging pitch.
+        ASSERT_EQ( result.size(), size_t( 4 * 3 * 4 ) );
+        for ( uint32_t y = 0; y < 3; y++ )
+            for ( size_t c = 0; c < 16; c++ )
+                EXPECT_EQ( result[y * 16 + c], uint8_t( ( y * 31 + c * 7 + 1 ) & 0xFF ) );
+
+        vhDestroyTexture( tex );
+        vhFlush( true );
+    }
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhDevice = originalDevice;
+    }
+    vhShutdown( true );
+    g_vhInit = g_testInitDefaults;
+}
+
+UTEST( Backend, AsyncReadbackDeviceFailures )
+{
+    TestEnsureShutdown();
+    g_vhInit = vhInitData{};
+    g_vhInit.nullMode = true;
+    vhInit( true );
+    vhFlush( true );
+
+    struct FailureDevice : vhNullDevice
+    {
+        enum Failure { None, FailStagingTexture, FailEventQuery, FailSubmit, FailMap, ShortPitch };
+        Failure failure = None;
+        std::vector< nvrhi::IEventQuery* > armed;
+        std::vector< nvrhi::IEventQuery* > completed;
+        std::vector< uint8_t > mapped;
+
+        nvrhi::StagingTextureHandle createStagingTexture( const nvrhi::TextureDesc& desc, nvrhi::CpuAccessMode access ) override
+        {
+            if ( failure == FailStagingTexture ) return nullptr;
+            return vhNullDevice::createStagingTexture( desc, access );
+        }
+
+        nvrhi::EventQueryHandle createEventQuery() override
+        {
+            if ( failure == FailEventQuery ) return nullptr;
+            return vhNullDevice::createEventQuery();
+        }
+
+        uint64_t executeCommandLists( nvrhi::ICommandList* const*, size_t, nvrhi::CommandQueue ) override
+        {
+            return failure == FailSubmit ? 0 : 1;
+        }
+
+        void setEventQuery( nvrhi::IEventQuery* query, nvrhi::CommandQueue ) override { armed.push_back( query ); }
+
+        bool pollEventQuery( nvrhi::IEventQuery* query ) override
+        {
+            return std::find( completed.begin(), completed.end(), query ) != completed.end();
+        }
+
+        void CompleteAll() { completed = armed; }
+
+        void* mapStagingTexture( nvrhi::IStagingTexture* tex, const nvrhi::TextureSlice&, nvrhi::CpuAccessMode, size_t* pRowPitch ) override
+        {
+            if ( failure == FailMap )
+            {
+                if ( pRowPitch ) *pRowPitch = 0;
+                return nullptr;
+            }
+            const nvrhi::TextureDesc& desc = tex->getDesc();
+            const size_t rowBytes = ( size_t ) desc.width * nvrhi::getFormatInfo( desc.format ).bytesPerBlock;
+            const size_t pitch = failure == ShortPitch ? rowBytes - 1 : rowBytes;
+            mapped.assign( pitch * desc.height + 1, 0 );
+            if ( pRowPitch ) *pRowPitch = pitch;
+            return mapped.data();
+        }
+    };
+
+    auto originalDevice = g_vhDevice;
+    auto* device = new FailureDevice;
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhDevice = nvrhi::DeviceHandle::Create( device );
+    }
+    {
+        vhTexture tex = vhAllocTexture();
+        vhCreateTexture2D( tex, "AsyncFailures", { 4, 3 }, 1, nvrhi::Format::RGBA8_UNORM );
+        vhFlush( true );
+
+        const FailureDevice::Failure cases[] = {
+            FailureDevice::FailStagingTexture,
+            FailureDevice::FailEventQuery,
+            FailureDevice::FailSubmit,
+            FailureDevice::FailMap,
+            FailureDevice::ShortPitch
+        };
+
+        vhReadbackID ticket = 6600;
+        for ( FailureDevice::Failure failure : cases )
+        {
+            device->failure = failure;
+            vhReadTextureAsync( ticket, tex, 0, 0, { 0, 0 }, { 4, 3 } );
+            vhFlush( true );
+            device->CompleteAll();
+
+            vhMem result = { 0xAB };
+            ASSERT_TRUE( vhGetReadback( ticket, result ) );
+            EXPECT_TRUE( result.empty() );
+            EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 0 ) );
+            ticket++;
+        }
+
+        device->failure = FailureDevice::None;
+        vhDestroyTexture( tex );
+        vhFlush( true );
+    }
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhDevice = originalDevice;
+    }
+    vhShutdown( true );
+    g_vhInit = g_testInitDefaults;
+}
+
+// A failed transient flush must record nothing and leave the pending write range intact.
+UTEST( Backend, AsyncReadbackFailedTransientFlushRecordsNothing )
+{
+    if ( g_vhInit.nullMode ) UTEST_SKIP( "Requires a real GPU flush path" );
+    if ( !g_testInit ) { vhInit( g_testInitQuiet ); g_testInit = true; }
+    vhFinish();
+    const int32_t errors = g_vhErrorCounter.load();
+
+    vhTexture tex = vhAllocTexture();
+    vhMem* fill = vhAllocMem( std::vector< uint8_t >( 64, 0x7E ) );
+    vhCreateTexture2D( tex, "AsyncFlushFail", { 8, 8 }, 1, nvrhi::Format::R8_UNORM, VRHI_TEXTURE_NONE, fill );
+    vhFinish();
+
+    auto& transient = vhCmdBackendStateTest::GlobalUniformBuffer();
+    struct PoisonedRange
+    {
+        vhTransientBuffer& buffer;
+        int64_t offset = 0;
+        int64_t flushedEnd = 0;
+        int64_t flushAlignment = 0;
+
+        explicit PoisonedRange( vhTransientBuffer& b ) : buffer( b )
+        {
+            std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+            offset = b.offset;
+            flushedEnd = b.flushedEnd;
+            flushAlignment = b.flushAlignment;
+            // Pretend a write is pending and force the mapped flush to reject the range.
+            b.Map_DeviceStateLocked();
+            b.offset = flushedEnd + 16;
+            b.flushAlignment = b.size * 4;
+        }
+
+        ~PoisonedRange()
+        {
+            std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+            buffer.offset = offset;
+            buffer.flushedEnd = flushedEnd;
+            buffer.flushAlignment = flushAlignment;
+        }
+    };
+
+    TestLogCapture logs;
+    {
+        PoisonedRange poisoned( transient );
+        vhReadTextureAsync( 6700, tex, 0, 0, { 0, 0 }, { 8, 8 } );
+        // The ticket is published only after the flush attempt, so no extra flush is needed.
+        ASSERT_TRUE( vrhi_test::WaitUntil( [] { return vhCmdBackendStateTest::ReadbackCount() == 1; } ) );
+
+        // The failed flush leaves the dirty range exactly where it was.
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        EXPECT_EQ( transient.offset, poisoned.flushedEnd + 16 );
+        EXPECT_EQ( transient.flushedEnd, poisoned.flushedEnd );
+    }
+
+    EXPECT_TRUE( logs.Contains( "flushMappedBuffer" ) );
+    EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 1 ) );
+
+    vhMem result = { 0xAB };
+    ASSERT_TRUE( vhGetReadback( 6700, result ) );
+    EXPECT_TRUE( result.empty() );
+    EXPECT_EQ( vhCmdBackendStateTest::ReadbackCount(), size_t( 0 ) );
+
+    logs.Clear();
+    vhDestroyTexture( tex );
+    vhFinish();
+    EXPECT_EQ( logs.ErrorCount(), 0 );
+    EXPECT_EQ( g_vhErrorCounter.load(), errors + 1 );
 }

@@ -304,121 +304,6 @@ void vhCmdBackendState::BE_BlitTexture( vhBackendTexture& bdst, vhBackendTexture
     }
 }
 
-void vhCmdBackendState::BE_ReadTextureSlow( vhBackendTexture& btex, vhMem* outData, int mip, int layer )
-{
-    VRHI_PROFILE_FUNCTION();
-    if ( !btex.handle || !outData ) return;
-    assert( btex.info.target != nvrhi::TextureDimension::Texture3D );
-    if ( mip < 0 || mip >= ( int ) btex.mipInfo.size() )
-    {
-        VRHI_ERR( "vhReadTextureSlow: mip %d out of range (0..%d)\n", mip, ( int ) btex.mipInfo.size() - 1 );
-        return;
-    }
-
-    auto desc = btex.handle->getDesc();
-    desc.isVirtual = false;
-    desc.isRenderTarget = false;
-    desc.isUAV = false;
-    desc.keepInitialState = true;
-    desc.initialState = nvrhi::ResourceStates::CopyDest;
-    desc.debugName = "BE_ReadTextureSlow Staging Texture";
-    desc.arraySize = 1;
-    if ( desc.dimension == nvrhi::TextureDimension::Texture2DArray
-        || desc.dimension == nvrhi::TextureDimension::TextureCube
-        || desc.dimension == nvrhi::TextureDimension::TextureCubeArray )
-    {
-        desc.dimension = nvrhi::TextureDimension::Texture2D;
-    }
-
-    nvrhi::StagingTextureHandle stagingTex;
-    {
-        vhProfile( "BE_ReadTextureSlow_StagingCreate", true );
-        std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        stagingTex = g_vhDevice->createStagingTexture( desc, nvrhi::CpuAccessMode::Read );
-        vhProfile( "BE_ReadTextureSlow_StagingCreate", false );
-    }
-
-    if ( !stagingTex ) return;
-
-    nvrhi::TextureSlice srcSlice;
-    srcSlice.mipLevel = mip;
-    srcSlice.arraySlice = layer;
-
-    nvrhi::TextureSlice dstSlice;
-    dstSlice.mipLevel = mip;
-    dstSlice.arraySlice = 0;
-
-    {
-        vhProfile( "BE_ReadTextureSlow_Copy", true );
-
-        nvrhi::EventQueryHandle fence;
-        {
-            std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-            fence = g_vhDevice->createEventQuery();
-        }
-        {
-            std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-            nvrhi::CommandListParameters params = { .queueType = nvrhi::CommandQueue::Graphics };
-            auto cmdList = g_vhDevice->createCommandList( params );
-            cmdList->open();
-            cmdList->copyTexture( stagingTex, dstSlice, btex.handle, srcSlice );
-            cmdList->close();
-            if ( g_vhDevice->executeCommandList( cmdList, nvrhi::CommandQueue::Graphics ) != 0 )
-                g_vhCmdQueueSubmitted[( uint64_t ) nvrhi::CommandQueue::Graphics] = true;
-            g_vhDevice->setEventQuery( fence, nvrhi::CommandQueue::Graphics );
-        }
-        bool done = false;
-        for ( int attempt = 0; attempt < 100000 && !done; attempt++ )
-        {
-            {
-                std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-                done = g_vhDevice->pollEventQuery( fence );
-            }
-            if ( !done ) std::this_thread::sleep_for( std::chrono::microseconds( 100 ) );
-        }
-        vhProfile( "BE_ReadTextureSlow_Copy", false );
-    }
-
-    void* pData = nullptr;
-    size_t rowPitch = 0;
-
-    {
-        vhProfile( "BE_ReadTextureSlow_Map", true );
-        std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        pData = g_vhDevice->mapStagingTexture( stagingTex, dstSlice, nvrhi::CpuAccessMode::Read, &rowPitch );
-        vhProfile( "BE_ReadTextureSlow_Map", false );
-    }
-
-    if ( pData )
-    {
-        const auto& mipInfo = btex.mipInfo[mip];
-        int height = mipInfo.dimensions.y;
-        int expectedPitch = mipInfo.pitch;
-
-        if ( outData->size() < ( size_t ) mipInfo.slice_size )
-        {
-            outData->resize( mipInfo.slice_size );
-        }
-
-        uint8_t* src = ( uint8_t* ) pData;
-        uint8_t* dst = outData->data();
-
-        vhProfile( "BE_ReadTextureSlow_CopyCPU", true );
-        for ( int y = 0; y < height; ++y )
-        {
-            memcpy( dst + ( size_t ) y * expectedPitch, src + ( size_t ) y * rowPitch, expectedPitch );
-        }
-        vhProfile( "BE_ReadTextureSlow_CopyCPU", false );
-
-        {
-            vhProfile( "BE_ReadTextureSlow_Unmap", true );
-            std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-            g_vhDevice->unmapStagingTexture( stagingTex );
-            vhProfile( "BE_ReadTextureSlow_Unmap", false );
-        }
-    }
-}
-
 void vhCmdBackendState::BE_ResizeBuffer( vhBackendBuffer& bbuf, uint64_t size )
 {
     VRHI_PROFILE_FUNCTION();
@@ -478,70 +363,6 @@ void vhCmdBackendState::BE_UpdateBuffer( vhBackendBuffer& bbuf, uint64_t offset,
             cmdlist->writeBuffer( bbuf.handle, p, size, offset );
         } );
         vhProfile( "BE_UpdateBuffer_Write", false );
-    }
-}
-
-void vhCmdBackendState::BE_ReadBufferSlow( vhBackendBuffer& bbuf, vhMem* outData, uint64_t offset, uint64_t size )
-{
-    VRHI_PROFILE_FUNCTION();
-    if ( !bbuf.handle || !outData ) return;
-    const uint64_t totalSize = bbuf.desc.byteSize;
-    if ( offset >= totalSize ) return;
-    if ( size == 0 ) size = totalSize;
-    size = std::min( size, totalSize - offset );
-
-    nvrhi::BufferDesc stagingDesc;
-    stagingDesc.byteSize = size;
-    stagingDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
-    stagingDesc.keepInitialState = true;
-    stagingDesc.debugName = "BE_ReadBufferSlow_Staging";
-
-    nvrhi::BufferHandle staging;
-    {
-        std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        staging = g_vhDevice->createBuffer( stagingDesc );
-    }
-    if ( !staging ) return;
-
-    {
-        nvrhi::EventQueryHandle fence;
-        {
-            std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-            fence = g_vhDevice->createEventQuery();
-        }
-        {
-            std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-            nvrhi::CommandListParameters params = { .queueType = nvrhi::CommandQueue::Graphics };
-            auto cmdList = g_vhDevice->createCommandList( params );
-            cmdList->open();
-            cmdList->copyBuffer( staging, 0, bbuf.handle, offset, size );
-            cmdList->close();
-            if ( g_vhDevice->executeCommandList( cmdList, nvrhi::CommandQueue::Graphics ) != 0 )
-                g_vhCmdQueueSubmitted[( uint64_t ) nvrhi::CommandQueue::Graphics] = true;
-            g_vhDevice->setEventQuery( fence, nvrhi::CommandQueue::Graphics );
-        }
-        bool done = false;
-        for ( int attempt = 0; attempt < 100000 && !done; attempt++ )
-        {
-            {
-                std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-                done = g_vhDevice->pollEventQuery( fence );
-            }
-            if ( !done ) std::this_thread::sleep_for( std::chrono::microseconds( 100 ) );
-        }
-    }
-
-    outData->resize( size );
-    void* pData = nullptr;
-    {
-        std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        pData = g_vhDevice->mapBuffer( staging, nvrhi::CpuAccessMode::Read );
-    }
-    if ( pData )
-    {
-        memcpy( outData->data(), pData, size );
-        std::lock_guard<std::mutex> lock( g_nvRHIStateMutex );
-        g_vhDevice->unmapBuffer( staging );
     }
 }
 
@@ -2348,6 +2169,7 @@ void vhCmdBackendState::init()
     backendShaders.reserve( 128 );
     backendStates.reserve( 32 );
     backendTimerQueries.reserve( 16 );
+    backendReadbacks.reserve( 16 );
     backendHeaps.reserve( 8 );
 
     if ( !m_globalUniformBuffer.handle[0] )
@@ -2423,6 +2245,8 @@ void vhCmdBackendState::shutdown()
     backendShaders.clear();
     for ( auto& entry : m_uniformPackingSchemas ) entry.second.plans.clear();
     backendTimerQueries.clear();
+    // Drain every staging reference before the device goes away. Callers must stop polling first.
+    backendReadbacks.clear();
 
     // Clear static caches and release all RefCountPtr members
     s_layoutToShader.clear();
@@ -2874,32 +2698,23 @@ void vhCmdBackendState::Handle_vhReadTextureSlow( VIDL_vhReadTextureSlow* cmd )
 {
     VRHI_PROFILE_FUNCTION();
     BE_CmdRAII cmdRAII( cmd );
-    // NO dataRAII here - outData is owned by the caller.
-
-    if ( cmd->texture == VRHI_INVALID_HANDLE )
-    {
-        return;
-    }
-
-    if ( backendTextures.find( cmd->texture ) == backendTextures.end() )
+    if ( cmd->texture == VRHI_INVALID_HANDLE ) return;
+    auto it = backendTextures.find( cmd->texture );
+    if ( it == backendTextures.end() )
     {
         VRHI_ERR( "vhReadTextureSlow() : Texture %d not found!\n", cmd->texture );
         return;
     }
+    it->second->ReadSlow( cmd->outData, cmd->mip, cmd->layer );
+}
 
-    auto& btex = *backendTextures[cmd->texture];
-    if ( btex.info.samples > 1 )
-    {
-        VRHI_ERR( "vhReadTextureSlow() : Cannot read a multisampled texture!\n" );
-        return;
-    }
-    if ( btex.info.target == nvrhi::TextureDimension::Texture3D )
-    {
-        VRHI_ERR( "vhReadTextureSlow() : 3D textures are not supported for readback yet!\n" );
-        return;
-    }
+void vhCmdBackendState::Handle_vhReadTextureAsync( VIDL_vhReadTextureAsync* cmd )
+{
+    VRHI_PROFILE_FUNCTION();
+    BE_CmdRAII cmdRAII( cmd );
 
-    BE_ReadTextureSlow( btex, cmd->outData, cmd->mip, cmd->layer );
+    auto it = cmd->texture != VRHI_INVALID_HANDLE ? backendTextures.find( cmd->texture ) : backendTextures.end();
+    BE_ReadTextureAsync( it == backendTextures.end() ? nullptr : it->second.get(), cmd );
 }
 
 void vhCmdBackendState::Handle_vhBlitTexture( VIDL_vhBlitTexture* cmd )
@@ -4975,6 +4790,9 @@ void vhCmdBackendState::Handle_vhFlushInternal( VIDL_vhFlushInternal* cmd )
         // Submit pending command lists.
         vhCmdListFlushAll_DeviceStateLocked();
 
+        // Abandoned tickets release their staging resource here, not per draw.
+        BE_ReapAbandonedReadbacks_DeviceStateLocked();
+
         // Snapshot queue submission IDs before advancing the uniform rings.
         for ( auto* buffer : uniformBuffers )
         {
@@ -5205,7 +5023,23 @@ void vhCmdBackendState::Handle_vhReadBufferSlow( VIDL_vhReadBufferSlow* cmd )
         VRHI_ERR( "vhReadBufferSlow: Buffer %d not found!\n", cmd->buffer );
         return;
     }
-    BE_ReadBufferSlow( *it->second, cmd->outData, cmd->offset, cmd->size );
+    it->second->ReadSlow( cmd->outData, cmd->offset, cmd->size );
+}
+
+void vhCmdBackendState::Handle_vhReadBufferAsync( VIDL_vhReadBufferAsync* cmd )
+{
+    VRHI_PROFILE_FUNCTION();
+    BE_CmdRAII cmdRAII( cmd );
+
+    auto it = cmd->buffer != VRHI_INVALID_HANDLE ? backendBuffers.find( cmd->buffer ) : backendBuffers.end();
+    BE_ReadBufferAsync( it == backendBuffers.end() ? nullptr : it->second.get(), cmd );
+}
+
+void vhCmdBackendState::Handle_vhDestroyReadback( VIDL_vhDestroyReadback* cmd )
+{
+    BE_CmdRAII cmdRAII( cmd );
+
+    BE_DestroyReadback( cmd->id );
 }
 
 void vhCmdBackendState::Handle_vhBlitBuffer( VIDL_vhBlitBuffer* cmd )
@@ -5829,6 +5663,11 @@ bool vhBackendQueryState( vhStateId id, vhState& outState )
 float vhBackendQueryTimer( vhTimerID timerID )
 {
     return g_vhCmdBackendState.QueryTimer( timerID );
+}
+
+bool vhBackendQueryReadback( vhReadbackID id, vhMem& outData )
+{
+    return g_vhCmdBackendState.QueryReadback( id, outData );
 }
 
 glm::u64vec2 vhBackendQueryTextureMemoryRequirements( vhTexture texture )

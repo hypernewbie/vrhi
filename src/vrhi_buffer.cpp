@@ -368,6 +368,40 @@ void vhReadBufferSlow( vhBuffer buffer, uint64_t offset, uint64_t size, vhMem* o
     vhFinish();
 }
 
+void vhReadBufferAsync( vhReadbackID id, vhBuffer buffer, uint64_t offset, uint64_t size )
+{
+    // Queue up command to copy the range into a staging resource. No wait, no drain.
+    auto cmd = vhCmdAlloc<VIDL_vhReadBufferAsync>( id, buffer, offset, size );
+    assert( cmd );
+    vhCmdEnqueue( cmd );
+}
+
+bool vhVerifyReadbackBuffer( const nvrhi::BufferDesc& desc, uint64_t offset, uint64_t size, uint64_t& outSize, const char* debugName )
+{
+    const uint64_t total = desc.byteSize;
+    if ( offset >= total )
+    {
+        VRHI_ERR( "%s: Offset %llu is outside the %llu byte buffer!\n", debugName, offset, total );
+        return false;
+    }
+
+    // Zero size means the remainder. Subtract instead of adding so a wrapped length cannot pass.
+    const uint64_t resolved = size == 0 ? total - offset : size;
+    if ( resolved > total - offset )
+    {
+        VRHI_ERR( "%s: Range [%llu, +%llu) exceeds the %llu byte buffer!\n", debugName, offset, resolved, total );
+        return false;
+    }
+    if ( ( offset % VRHI_READBACK_COPY_ALIGN ) != 0 || ( resolved % VRHI_READBACK_COPY_ALIGN ) != 0 )
+    {
+        VRHI_ERR( "%s: Offset %llu and size %llu must both be %d byte aligned!\n", debugName, offset, resolved, VRHI_READBACK_COPY_ALIGN );
+        return false;
+    }
+
+    outSize = resolved;
+    return true;
+}
+
 vhBuffer vhCreateVertexBuffer(
     vhBuffer buffer,
     const char* name,
