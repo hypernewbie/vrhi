@@ -405,6 +405,8 @@ constexpr uint32_t VRHI_SAMPLER_ANISOTROPY_8      = VRHI_SAMPLER_MAX_ANISOTROPY(
 constexpr uint32_t VRHI_SAMPLER_ANISOTROPY_16     = VRHI_SAMPLER_MAX_ANISOTROPY( 4 );
 constexpr uint32_t VRHI_SAMPLER_NONE              = 0x00000000;
 
+// WARNING: Limited backend, GPU and format support. Always check vhIsSamplerMinMaxSupported( viewFormat )
+// before using MIN or MAX. Keep a shader fallback for unsupported devices and formats.
 // Select the smallest or largest contributing texel instead of the weighted average.
 // Do not combine MIN and MAX, or use either with comparison or anisotropic filtering.
 constexpr uint64_t VRHI_SAMPLER_REDUCTION_NONE    = 0x0000000000000000;
