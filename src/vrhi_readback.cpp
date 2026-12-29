@@ -89,6 +89,11 @@ void vhCmdBackendState::BE_ReadBufferAsync( const vhBackendBuffer* bbuf, const V
         VRHI_ERR( "vhReadBufferAsync(): Buffer %d not found!\n", cmd->buffer );
         return;
     }
+    if ( bbuf->desc.isVirtual && !bbuf->heap )
+    {
+        VRHI_ERR( "vhReadBufferAsync(): Buffer %d does not have bound heap memory!\n", cmd->buffer );
+        return;
+    }
     uint64_t size = 0;
     if ( !vhVerifyReadbackBuffer( bbuf->desc, cmd->offset, cmd->size, size, "vhReadBufferAsync" ) ) return;
 

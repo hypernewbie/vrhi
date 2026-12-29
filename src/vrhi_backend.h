@@ -53,6 +53,7 @@ struct vhBackendBuffer
     std::string name;
     nvrhi::BufferHandle handle;
     nvrhi::BufferDesc desc;
+    nvrhi::HeapHandle heap;
     uint32_t stride = 0;
     uint64_t flags = 0;
     std::vector< vhVertexLayoutDef > layout;

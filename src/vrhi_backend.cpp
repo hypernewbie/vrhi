@@ -318,6 +318,7 @@ void vhCmdBackendState::BE_ResizeBuffer( vhBackendBuffer& bbuf, uint64_t size )
         vhProfile( "BE_ResizeBuffer_Create", true );
         std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
         bbuf.handle = g_vhDevice->createBuffer( bbuf.desc );
+        bbuf.heap = nullptr;
         vhProfile( "BE_ResizeBuffer_Create", false );
     }
 
@@ -3330,7 +3331,9 @@ void vhCmdBackendState::Handle_vhBindBufferMemory( VIDL_vhBindBufferMemory* cmd 
     if ( !g_vhDevice->bindBufferMemory( bufIt->second->handle, heapIt->second->handle, cmd->offset ) )
     {
         VRHI_ERR( "vhBindBufferMemory(): Failed to bind buffer %d to heap %d at offset %llu\n", cmd->buffer, cmd->heap, cmd->offset );
+        return;
     }
+    bufIt->second->heap = heapIt->second->handle;
 }
 
 void vhCmdBackendState::Handle_vhDestroyBuffer( VIDL_vhDestroyBuffer* cmd )

@@ -3565,6 +3565,14 @@ UTEST( Backend, BufferHeapAllocation )
     std::vector< uint8_t > testData( reqA.x, 0xAB );
     vhMem* uploadMem = vhAllocMem( testData );
     vhUpdateVertexBuffer( bufA, uploadMem, 0, 0 );
+    if ( !g_vhInit.nullMode )
+    {
+        vhReadBufferAsync( 6502, bufA, 0, 0 );
+        vhFinish();
+        vhMem result;
+        ASSERT_TRUE( vhGetReadback( 6502, result ) );
+        EXPECT_TRUE( result == testData );
+    }
     vhFlush();
 
     // Test convenience wrapper
@@ -6070,6 +6078,19 @@ UTEST( Backend, AsyncReadbackSubmissionAndEventOrder )
             for ( size_t c = 0; c < 16; c++ )
                 EXPECT_EQ( result[y * 16 + c], uint8_t( ( y * 31 + c * 7 + 1 ) & 0xFF ) );
 
+        // An unbound virtual buffer must fail before the copy or its submission.
+        TestLogCapture logs;
+        vhBuffer buf = vhAllocBuffer();
+        vhCreateStorageBuffer( buf, "AsyncUnbound", nullptr, 256, VRHI_BUFFER_VIRTUAL );
+        vhReadBufferAsync( 6501, buf, 0, 4 );
+        vhFlush( true );
+        EXPECT_EQ( device->order.size(), size_t( 2 ) );
+        EXPECT_TRUE( vhGetReadback( 6501, result ) );
+        EXPECT_TRUE( result.empty() );
+        EXPECT_TRUE( logs.Contains( "does not have bound heap memory" ) );
+        EXPECT_EQ( logs.ErrorCount(), 1 );
+
+        vhDestroyBuffer( buf );
         vhDestroyTexture( tex );
         vhFlush( true );
     }
