@@ -90,14 +90,6 @@ struct vhBackendShader
 
 #include "vrhi_state_cache.h"
 
-struct vhBackendTimerQuery
-{
-    nvrhi::TimerQueryHandle handles[VRHI_MAX_FRAMES_INFLIGHT];
-    int currentFrameIndex = 0;
-    float lastQueryTime = 0.0f; // Cached result in seconds
-    bool initialised = false;
-};
-
 struct vhBackendReadback
 {
     nvrhi::StagingTextureHandle stagingTexture;
@@ -164,7 +156,6 @@ class vhCmdBackendState : public VIDLHandler
     ankerl::unordered_dense::map< vhRTPipeline,  std::unique_ptr< vhBackendRTPipeline > >  backendRTPipelines;
     ankerl::unordered_dense::map< vhShaderTable, std::unique_ptr< vhBackendShaderTable > > backendShaderTables;
     ankerl::unordered_dense::map< vhDescriptorTable, std::unique_ptr< vhBackendDescriptorTable > > backendDescriptorTables;
-    ankerl::unordered_dense::map< vhTimerID,     std::unique_ptr< vhBackendTimerQuery > >  backendTimerQueries;
     ankerl::unordered_dense::map< vhReadbackID,  std::unique_ptr< vhBackendReadback > >    backendReadbacks;
     ankerl::unordered_dense::map< vhStateId,     vhState >                                 backendStates;
     ankerl::unordered_dense::map< vhHeap,        std::unique_ptr< vhBackendHeap > >        backendHeaps;
@@ -510,8 +501,6 @@ public:
     nvrhi::ShaderHandle QueryShaderHandle( vhShader handle );
 
     bool QueryState( vhStateId id, vhState& outState );
-
-    float QueryTimer( vhTimerID timerID );
 
     bool QueryReadback( vhReadbackID id, vhMem& outData );
 

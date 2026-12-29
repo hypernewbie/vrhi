@@ -497,6 +497,46 @@ UTEST( RHI, ExtraDeviceExtensions )
     g_vhInit.extraDeviceExtensions.clear();
 }
 
+UTEST( RHI, PipelineStatisticsCapability )
+{
+    TestEnsureShutdown();
+    for ( bool force12 : { false, true } )
+    {
+        g_vhInit.forceVulkan12 = force12;
+        vhInit( g_testInitQuiet );
+        bool supported = false;
+        if ( !g_vhInit.nullMode && !g_vhInit.useMetal )
+        {
+            VkPhysicalDeviceFeatures features = {};
+            vkGetPhysicalDeviceFeatures( vhGetVkPhysicalDevice(), &features );
+            supported = features.pipelineStatisticsQuery == VK_TRUE;
+        }
+        EXPECT_EQ( g_vhDeviceInfo.pipelineStatistics, supported );
+        EXPECT_EQ( vhStatsBreakdown().timerQueryCount, 0u );
+        if ( g_vhInit.useMetal && !g_vhInit.nullMode && !g_vhDevice->createTimerQuery() )
+        {
+            vhShutdown( g_testInitQuiet );
+            break;
+        }
+
+        // Exercise the logical device too: physical support alone does not enable the feature.
+        TestLogCapture logs;
+        g_vhInit.debugBlockWaitForBackend = false;
+        vhBeginTimerQuery( 1, true );
+        vhEndTimerQuery( 1 );
+        vhFinish();
+        vhGPUStats stats;
+        EXPECT_EQ( vhGetGPUStats( 1, stats ), !g_vhInit.nullMode );
+        EXPECT_EQ( stats.hasPipelineStatistics, supported );
+        EXPECT_EQ( vhStatsBreakdown().timerQueryCount, g_vhInit.nullMode ? 0u : 1u );
+        vhShutdown( g_testInitQuiet );
+        EXPECT_EQ( logs.ErrorCount(), 0 );
+        if ( g_vhInit.nullMode || g_vhInit.useMetal ) break;
+    }
+    g_vhInit.forceVulkan12 = g_testInitDefaults.forceVulkan12;
+    g_vhInit.debugBlockWaitForBackend = g_testInitDefaults.debugBlockWaitForBackend;
+}
+
 UTEST( RHI, IndirectCountCapability )
 {
     if ( g_vhInit.useMetal ) UTEST_SKIP( "Requires Vulkan drawIndirectCount feature queries" );

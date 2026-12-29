@@ -25,6 +25,7 @@ REQUIRED_TESTS = {
     "Graphics.IndependentBlendUnequalTargets",
     "Graphics.IndependentBlend",
     "RHI.Shader16BitControl",
+    "RHI.PipelineStatisticsCapability",
     "Native.MetalRejectsVulkanCallback",
     "ShaderInternal.IndependentBlendFactorsAndEquations",
     "ShaderInternal.IndependentBlendGlobalAndReset",
@@ -37,11 +38,13 @@ REQUIRED_TESTS = {
 
 # Tests that exercise another backend or an optional feature.
 ALLOWED_SKIPS_BY_REASON = {
+    "Requires Vulkan timer submissions": {"GPUTimer.SubmissionBoundaries", "GPUTimer.FailuresAndReinit"},
     "Timestamp queries not producing results on this device/backend": {
         "Backend.TimerQueryBasic", "Backend.TimerQueryMultiple",
     },
     "Timestamp queries not supported on this device/backend": {
         "Backend.TimerQueryBasic", "Backend.TimerQueryMultiple",
+        "GPUTimer.NestedScopes", "GPUTimer.SubmissionBoundaries", "GPUTimer.CountersAndRingReuse", "GPUTimer.FailuresAndReinit",
     },
     "VRS not supported on this device": {"Graphics.VRS_Smoke"},
     "Requires Metal Tier 2 argument buffers": {"Bindless.MetalLargeTableSparseSlots"},

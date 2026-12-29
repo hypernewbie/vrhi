@@ -14,11 +14,12 @@ struct VIDL_vhBeginTimerQuery
     static constexpr uint64_t kMagic = 0x178A2421;
     uint64_t MAGIC = kMagic;
     vhTimerID timerID;
+    bool pipelineStatistics = false;
 
     VIDL_vhBeginTimerQuery() = default;
 
-    VIDL_vhBeginTimerQuery(vhTimerID _timerID)
-        : timerID(_timerID) {}
+    VIDL_vhBeginTimerQuery(vhTimerID _timerID, bool _pipelineStatistics)
+        : timerID(_timerID), pipelineStatistics(_pipelineStatistics) {}
 };
 
 struct VIDL_vhEndTimerQuery

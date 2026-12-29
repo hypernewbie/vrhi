@@ -58,6 +58,37 @@ std::atomic<uint64_t> g_vhFrameCount = 0;
 vhRenderStats g_vhLastFrameStats = {};
 vhDeviceInfo g_vhDeviceInfo = {};
 
+// One ring per timer ID. A segment is the part of the interval recorded on one graphics list.
+struct vhTimerQuery
+{
+    struct Segment
+    {
+        nvrhi::TimerQueryHandle timers[VRHI_MAX_FRAMES_INFLIGHT];
+        VkQueryPool pool = VK_NULL_HANDLE;
+    };
+
+    struct Sample
+    {
+        vhGPUStats stats;
+        uint32_t segments = 0;
+        bool submitted = false;
+        bool discard = false;
+        bool resolved = false;
+    };
+
+    std::vector< Segment > segments;
+    Sample samples[VRHI_MAX_FRAMES_INFLIGHT];
+    nvrhi::EventQueryHandle completion[VRHI_MAX_FRAMES_INFLIGHT];
+    uint32_t head = 0;
+    uint32_t count = 0;
+    float lastQueryTime = 0.0f;
+    bool skipEnd = false;
+};
+
+// std::unordered_map keeps the addresses held by open scopes stable across rehashes.
+static std::unordered_map< vhTimerID, vhTimerQuery > s_timerQueries;
+std::vector< vhTimerScope > g_vhTimerScopes;
+
 static VkSurfaceKHR vhCreateSurface( VkInstance instance, void* windowHandle, void* displayHandle,
     bool headless, bool linuxUseWayland, bool macOSWindowIsNSView, bool quiet )
 {
@@ -632,6 +663,10 @@ void vhInit( bool quiet )
             if ( !quiet ) VRHI_LOG( g_vhDeviceInfo.shaderInt16 ? "    Enabled shaderInt16.\n" : "    shaderInt16 requested but unsupported; continuing.\n" );
         }
 
+        VkPhysicalDeviceFeatures pipelineStats = {};
+        pipelineStats.pipelineStatisticsQuery = VK_TRUE;
+        g_vhDeviceInfo.pipelineStatistics = vkbPhys.enable_features_if_present( pipelineStats );
+
         if ( !g_vhInit.extraDeviceExtensions.empty() )
         {
             std::vector< std::string > alreadyEnabled = vkbPhys.get_extensions();
@@ -1101,6 +1136,19 @@ void vhShutdown( bool quiet )
         vkDeviceWaitIdle( g_vulkanDevice );
     }
 
+    {
+        std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+        g_vhTimerScopes.clear();
+        for ( auto& entry : s_timerQueries )
+        {
+            for ( auto& segment : entry.second.segments )
+            {
+                if ( segment.pool ) VULKAN_HPP_DEFAULT_DISPATCHER.vkDestroyQueryPool( g_vulkanDevice, segment.pool, nullptr );
+            }
+        }
+        s_timerQueries.clear();
+    }
+
     // Release cached references to swapchain images before destroying their views/images.
     vhPSOCacheShutdown();
     vhSamplerCacheShutdown();
@@ -1275,7 +1323,10 @@ vhResourceBreakdown vhStatsBreakdown()
         VRHI_ERR( "vhStatsBreakdown(): Device not initialised.\n" );
         return {};
     }
-    return vhBackendQueryStatsBreakdown();
+    vhResourceBreakdown out = vhBackendQueryStatsBreakdown();
+    std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+    out.timerQueryCount = ( uint32_t ) s_timerQueries.size();
+    return out;
 }
  
 uint64_t vhGetFrameNumber()
@@ -1605,9 +1656,9 @@ void vhResizeCleanup()
     vhCmdEnqueue( cmd );
 }
 
-void vhBeginTimerQuery( vhTimerID timerID )
+void vhBeginTimerQuery( vhTimerID timerID, bool pipelineStatistics )
 {
-    VIDL_vhBeginTimerQuery* cmd = vhCmdAlloc<VIDL_vhBeginTimerQuery>( timerID );
+    VIDL_vhBeginTimerQuery* cmd = vhCmdAlloc<VIDL_vhBeginTimerQuery>( timerID, pipelineStatistics );
     vhCmdEnqueue( cmd );
 }
 
@@ -1619,7 +1670,260 @@ void vhEndTimerQuery( vhTimerID timerID )
 
 float vhGetTimerQueryTime( vhTimerID timerID )
 {
-    return vhBackendQueryTimer( timerID );
+    std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+    auto it = s_timerQueries.find( timerID );
+    return it != s_timerQueries.end() ? it->second.lastQueryTime : 0.0f;
+}
+
+static VkQueryPool vhCreatePipelineQueryPool_DeviceStateLocked()
+{
+    VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    info.queryCount = VRHI_MAX_FRAMES_INFLIGHT;
+    info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+                              VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+
+    VkQueryPool pool = VK_NULL_HANDLE;
+    VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateQueryPool( g_vulkanDevice, &info, nullptr, &pool );
+    if ( result != VK_SUCCESS )
+    {
+        VRHI_ERR( "vhBeginTimerQuery(): vkCreateQueryPool failed (%d)\n", result );
+        return VK_NULL_HANDLE;
+    }
+    return pool;
+}
+
+static VkCommandBuffer vhTimerCommandBuffer_DeviceStateLocked( nvrhi::ICommandList* cmdlist )
+{
+    cmdlist->commitBarriers();
+    cmdlist->clearState();
+    return ( VkCommandBuffer ) cmdlist->getNativeObject( nvrhi::ObjectTypes::VK_CommandBuffer ).pointer;
+}
+
+static void vhBeginTimerSegment_DeviceStateLocked( nvrhi::ICommandList* cmdlist, const vhTimerScope& scope )
+{
+    auto& query = *scope.query;
+    auto& sample = query.samples[scope.index];
+    if ( sample.segments == query.segments.size() ) query.segments.emplace_back();
+    auto& segment = query.segments[sample.segments];
+    auto& timer = segment.timers[scope.index];
+    if ( !timer ) timer = g_vhDevice->createTimerQuery();
+    auto& completion = query.completion[scope.index];
+    if ( timer && !completion ) completion = g_vhDevice->createEventQuery();
+    if ( !timer || !completion )
+    {
+        sample.discard = true;
+        return;
+    }
+    if ( sample.stats.hasPipelineStatistics && !segment.pool ) segment.pool = vhCreatePipelineQueryPool_DeviceStateLocked();
+    if ( sample.stats.hasPipelineStatistics && !segment.pool )
+    {
+        sample.discard = true;
+        return;
+    }
+
+    sample.segments++;
+    g_vhDevice->resetTimerQuery( timer );
+    cmdlist->beginTimerQuery( timer );
+    if ( sample.stats.hasPipelineStatistics )
+    {
+        VkCommandBuffer cmd = vhTimerCommandBuffer_DeviceStateLocked( cmdlist );
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdResetQueryPool( cmd, segment.pool, scope.index, 1 );
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdBeginQuery( cmd, segment.pool, scope.index, 0 );
+    }
+}
+
+static void vhEndTimerSegment_DeviceStateLocked( nvrhi::ICommandList* cmdlist, const vhTimerScope& scope )
+{
+    auto& sample = scope.query->samples[scope.index];
+    if ( sample.discard ) return;
+    auto& segment = scope.query->segments[sample.segments - 1];
+    if ( sample.stats.hasPipelineStatistics )
+    {
+        VkCommandBuffer cmd = vhTimerCommandBuffer_DeviceStateLocked( cmdlist );
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdEndQuery( cmd, segment.pool, scope.index );
+    }
+    cmdlist->endTimerQuery( segment.timers[scope.index] );
+}
+
+void vhSuspendTimers_DeviceStateLocked( nvrhi::ICommandList* cmdlist )
+{
+    for ( auto& scope : g_vhTimerScopes )
+        if ( !scope.ended ) vhEndTimerSegment_DeviceStateLocked( cmdlist, scope );
+}
+
+void vhSubmitTimers_DeviceStateLocked( uint64_t instance )
+{
+    // Only scopes still open after this submission resume on the next graphics list.
+    std::erase_if( g_vhTimerScopes, [instance]( const vhTimerScope& scope )
+    {
+        auto& sample = scope.query->samples[scope.index];
+        if ( instance )
+        {
+            auto& completion = scope.query->completion[scope.index];
+            g_vhDevice->resetEventQuery( completion );
+            g_vhDevice->setEventQuery( completion, nvrhi::CommandQueue::Graphics );
+        }
+        else
+        {
+            // Earlier segments may still be in flight. Retire them, but never publish a prefix.
+            if ( !sample.discard ) sample.segments--;
+            sample.discard = true;
+        }
+        if ( !scope.ended && !sample.discard ) return false;
+        if ( !scope.ended ) scope.query->skipEnd = true;
+        sample.submitted = true;
+        return true;
+    } );
+}
+
+void vhResumeTimers_DeviceStateLocked( nvrhi::ICommandList* cmdlist )
+{
+    for ( auto& scope : g_vhTimerScopes ) vhBeginTimerSegment_DeviceStateLocked( cmdlist, scope );
+}
+
+static bool vhResolveTimer_DeviceStateLocked( vhTimerQuery& query, uint32_t index )
+{
+    auto& sample = query.samples[index];
+    if ( sample.resolved ) return true;
+    if ( !sample.submitted ) return false;
+
+    // The previous results can remain available until the GPU executes this sample's reset.
+    if ( sample.segments && !g_vhDevice->pollEventQuery( query.completion[index] ) ) return false;
+    for ( uint32_t i = 0; i < sample.segments; i++ )
+    {
+        if ( !g_vhDevice->pollTimerQuery( query.segments[i].timers[index] ) ) return false;
+    }
+
+    // Do not consume any timestamp until all the counters for this interval are ready.
+    vhGPUStats stats = sample.stats;
+    if ( stats.hasPipelineStatistics && !sample.discard )
+    {
+        for ( uint32_t i = 0; i < sample.segments; i++ )
+        {
+            uint64_t values[4];
+            VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetQueryPoolResults( g_vulkanDevice, query.segments[i].pool, index, 1,
+                sizeof( values ), values, sizeof( values ), VK_QUERY_RESULT_64_BIT );
+            if ( result == VK_NOT_READY ) return false;
+            if ( result != VK_SUCCESS )
+            {
+                VRHI_ERR( "vhGetGPUStats(): vkGetQueryPoolResults failed (%d)\n", result );
+                sample.discard = true;
+                break;
+            }
+            // Vulkan returns the enabled statistics in ascending bit order.
+            stats.inputPrimitives += values[0];
+            stats.vertexInvocations += values[1];
+            stats.fragmentInvocations += values[2];
+            stats.computeInvocations += values[3];
+        }
+    }
+    if ( !sample.discard )
+    {
+        for ( uint32_t i = 0; i < sample.segments; i++ )
+            stats.time += g_vhDevice->getTimerQueryTime( query.segments[i].timers[index] );
+        sample.stats = stats;
+        query.lastQueryTime = stats.time;
+    }
+    sample.resolved = true;
+    return true;
+}
+
+bool vhBeginTimerQuery_DeviceStateLocked( vhTimerID timerID, bool pipelineStatistics )
+{
+    auto& query = s_timerQueries[timerID];
+    bool counters = pipelineStatistics && g_vhDeviceInfo.pipelineStatistics;
+    for ( auto& scope : g_vhTimerScopes )
+    {
+        if ( scope.ended ) continue;
+        if ( scope.query == &query )
+        {
+            VRHI_ERR( "vhBeginTimerQuery(): Timer ID %llu is already active.\n", ( unsigned long long ) timerID );
+            return false;
+        }
+        if ( scope.query->samples[scope.index].stats.hasPipelineStatistics ) counters = false;
+    }
+
+    // Update the legacy time cache without consuming the samples kept for vhGetGPUStats.
+    for ( uint32_t i = 0; i < query.count; i++ )
+        if ( !vhResolveTimer_DeviceStateLocked( query, ( query.head + i ) % VRHI_MAX_FRAMES_INFLIGHT ) ) break;
+    if ( query.count == VRHI_MAX_FRAMES_INFLIGHT )
+    {
+        if ( !query.samples[query.head].resolved )
+        {
+            query.skipEnd = true;
+            return false;
+        }
+        query.head = ( query.head + 1 ) % VRHI_MAX_FRAMES_INFLIGHT;
+        query.count--;
+    }
+
+    auto cmdlist = vhCmdListGet_DeviceStateLocked();
+    uint32_t index = ( query.head + query.count ) % VRHI_MAX_FRAMES_INFLIGHT;
+    auto& sample = query.samples[index];
+    sample = {};
+    sample.stats.hasPipelineStatistics = counters;
+    vhTimerScope scope = { &query, index };
+    vhBeginTimerSegment_DeviceStateLocked( cmdlist, scope );
+    query.skipEnd = sample.discard;
+    if ( sample.discard ) return false;
+    query.count++;
+    g_vhTimerScopes.push_back( scope );
+    return counters;
+}
+
+bool vhEndTimerQuery_DeviceStateLocked( vhTimerID timerID )
+{
+    auto it = s_timerQueries.find( timerID );
+    if ( it != s_timerQueries.end() )
+    {
+        auto& query = it->second;
+        if ( query.skipEnd )
+        {
+            query.skipEnd = false;
+            // Do not retain an ID if the first timer could not be created.
+            if ( !query.completion[0] ) s_timerQueries.erase( it );
+            return false;
+        }
+        for ( auto scope = g_vhTimerScopes.begin(); scope != g_vhTimerScopes.end(); ++scope )
+        {
+            if ( scope->ended || scope->query != &query ) continue;
+            auto& sample = query.samples[scope->index];
+            // A flush immediately before end already recorded the final timestamp.
+            const auto graphics = ( uint64_t ) nvrhi::CommandQueue::Graphics;
+            if ( !g_vhCmdListOpen[graphics] )
+            {
+                sample.submitted = true;
+                g_vhTimerScopes.erase( scope );
+                return false;
+            }
+            vhEndTimerSegment_DeviceStateLocked( g_vhCmdLists[graphics], *scope );
+            scope->ended = true;
+            return sample.stats.hasPipelineStatistics;
+        }
+    }
+    VRHI_ERR( "vhEndTimerQuery(): No active timer for ID %llu.\n", ( unsigned long long ) timerID );
+    return false;
+}
+
+bool vhGetGPUStats( vhTimerID timerID, vhGPUStats& outStats )
+{
+    std::lock_guard< std::mutex > lock( g_nvRHIStateMutex );
+    auto it = s_timerQueries.find( timerID );
+    if ( it == s_timerQueries.end() ) return false;
+    auto& query = it->second;
+    while ( query.count && vhResolveTimer_DeviceStateLocked( query, query.head ) )
+    {
+        auto& sample = query.samples[query.head];
+        query.head = ( query.head + 1 ) % VRHI_MAX_FRAMES_INFLIGHT;
+        query.count--;
+        if ( sample.discard ) continue;
+        outStats = sample.stats;
+        return true;
+    }
+    return false;
 }
 
 bool vhFrame()
