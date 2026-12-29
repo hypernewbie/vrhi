@@ -689,7 +689,7 @@ UTEST_F( State, Hashing_BindingSet_Differentiation )
     // Check resource handle differentiation
     {
         nvrhi::BindingSetDesc desc = baseDesc;
-        desc.bindings[0].resourceHandle = ( nvrhi::ITexture* ) 0x12345678;
+        desc.bindings[0].resourceHandle = vhGetDummyBindingItem( layoutDesc.bindings[0] ).resourceHandle;
         EXPECT_NE( baseHash, vhHashBindingSet( desc, layout ) );
     }
 
@@ -732,7 +732,7 @@ UTEST_F( State, Hashing_BindingSet_ViewParameters )
     // Handle is NON-NULL: view parameters SHOULD change the hash
     {
         nvrhi::BindingSetDesc desc;
-        desc.addItem( nvrhi::BindingSetItem::Texture_SRV( 0, ( nvrhi::ITexture* ) 0xDEADBEEFull ) );
+        desc.addItem( vhGetDummyBindingItem( layoutDesc.bindings[0] ) );
         uint64_t validHandleHash = vhHashBindingSet( desc, layout );
 
         // Check format impact
@@ -807,7 +807,7 @@ UTEST_F( State, Hashing_BindingSet_RawData )
     }
 
     nvrhi::BindingSetDesc desc;
-    desc.addItem( nvrhi::BindingSetItem::Texture_SRV( 0, ( nvrhi::ITexture* ) 0x1 ) );
+    desc.addItem( vhGetDummyBindingItem( layoutDesc.bindings[0] ) );
 
     // Verify rawData[0] impact
     desc.bindings[0].rawData[0] = 100;
