@@ -2112,6 +2112,203 @@ float4 main( uint id : SV_VulkanVertexID ) : SV_Position
 }
 )";
 
+template< typename Fn >
+static bool VerifyAttachmentPixels( vhTexture rt, int mip, int layer, int size, Fn fnExpected )
+{
+    vhMem pixels;
+    vhReadTextureSlow( rt, mip, layer, &pixels );
+    if ( pixels.size() != size_t( size * size * 4 ) ) return false;
+
+    for ( int y = 0; y < size; ++y )
+    for ( int x = 0; x < size; ++x )
+    {
+        uint32_t actual;
+        memcpy( &actual, pixels.data() + ( y * size + x ) * 4, sizeof( actual ) );
+        const uint32_t expected = fnExpected( x, y );
+        if ( actual != expected )
+        {
+            UTEST_PRINTF( "Mip %d layer %d pixel (%d, %d): expected %08x, got %08x\n", mip, layer, x, y, expected, actual );
+            return false;
+        }
+    }
+    return true;
+}
+
+UTEST_F( Graphics, ColorAttachmentClearLoad )
+{
+    if ( g_vhInit.nullMode ) { UTEST_SKIP( "Rendering requires GPU in Null RHI mode" ); }
+    const int32_t errors = g_vhErrorCounter.load();
+    const int size = 16;
+    vhTexture rt = CreateTestTexture( size, size, nvrhi::Format::RGBA8_UNORM );
+    vhTexture copy = CreateTestTexture( size, size, nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_BLIT_DST );
+    vhShader vs = CreateTestShader( g_fullscreenVS, VRHI_SHADER_STAGE_VERTEX );
+    vhShader ps = CreateTestShader( g_pushConstPS, VRHI_SHADER_STAGE_PIXEL );
+    ASSERT_NE( vs, VRHI_INVALID_HANDLE );
+    ASSERT_NE( ps, VRHI_INVALID_HANDLE );
+
+    const vhStateId sid = 1991, sidPartial = 1992;
+    vhState state;
+    state.SetColourAttachment( 0, rt ).SetViewRect( glm::vec4( 0, 0, size, size ) )
+         .SetViewScissor( glm::vec4( 8, 8, 4, 4 ) ).SetStateFlags( VRHI_STATE_WRITE_MASK )
+         .SetPushConstants( glm::vec4( 1, 1, 0, 1 ) ).SetClearColor( glm::vec4( 1, 0, 1, 1 ) )
+         .SetProgram( vhCreateGfxProgram( vs, ps ) );
+
+    // Warm the PSO and leave the second state ID clean for both follow-up draws.
+    vhSetState( sidPartial, state );
+    vhClear( sidPartial );
+    vhDraw( sidPartial, 3 );
+    vhFinish();
+    const int32_t psos = g_vhPSOCompileCounter.load();
+    state.SetViewScissor( glm::vec4( 2, 2, 4, 4 ) ).SetPushConstants( glm::vec4( 0, 1, 0, 1 ) );
+
+    for ( int i = 0; i < 2; ++i )
+    {
+        state.SetClearColor( i == 0 ? glm::vec4( 1, 0, 0, 1 ) : glm::vec4( 0, 0, 1, 1 ) );
+        vhSetState( sid, state, VRHI_DIRTY_ALL );
+        vhDraw( sid, 3, 1, 0, 0, VRHI_DRAW_CLEAR_COLOR_LOAD );
+        if ( i == 1 )
+        {
+            vhBlitTexture( copy, rt );
+            vhFlush();
+        }
+        vhDraw( sidPartial, 3 );
+
+        EXPECT_TRUE( VerifyAttachmentPixels( rt, 0, 0, size, [i]( int x, int y ) -> uint32_t
+        {
+            if ( x >= 2 && x < 6 && y >= 2 && y < 6 ) return 0xFF00FF00;
+            if ( x >= 8 && x < 12 && y >= 8 && y < 12 ) return 0xFF00FFFF;
+            return i == 0 ? 0xFF0000FF : 0xFFFF0000;
+        } ) );
+    }
+
+    state.SetViewScissor( glm::vec4( 0, 0, size, size ) );
+    vhSetState( sid, state );
+    vhDraw( sid, 3, 1, 0, 0, VRHI_DRAW_DISCARD_COLOR_LOAD );
+    EXPECT_TRUE( VerifyAttachmentPixels( rt, 0, 0, size, []( int, int ) { return 0xFF00FF00u; } ) );
+    EXPECT_EQ( g_vhPSOCompileCounter.load(), psos );
+    EXPECT_EQ( g_vhErrorCounter.load(), errors );
+
+    vhDestroyTexture( copy ); vhDestroyTexture( rt ); vhDestroyShader( vs ); vhDestroyShader( ps );
+    vhFinish();
+}
+
+UTEST_F( Graphics, ColorAttachmentActionSlice )
+{
+    if ( g_vhInit.nullMode ) { UTEST_SKIP( "Rendering requires GPU in Null RHI mode" ); }
+    const int32_t errors = g_vhErrorCounter.load();
+    vhTexture rt = vhCreateTexture2DArray( vhAllocTexture(), "AttachmentSlices", glm::ivec2( 16 ), 2, 2,
+        nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_RT );
+    vhShader vs = CreateTestShader( g_fullscreenVS, VRHI_SHADER_STAGE_VERTEX );
+    vhShader ps = CreateTestShader( g_pushConstPS, VRHI_SHADER_STAGE_PIXEL );
+    ASSERT_NE( vs, VRHI_INVALID_HANDLE );
+    ASSERT_NE( ps, VRHI_INVALID_HANDLE );
+
+    const glm::vec4 sentinels[] = { { 1, 0, 1, 1 }, { 0, 1, 1, 1 }, { 0, 0, 1, 1 }, { 1, 1, 0, 1 } };
+    const uint32_t expected[] = { 0xFFFF00FF, 0xFFFFFF00, 0xFFFF0000, 0xFF00FFFF };
+    const vhStateId sid = 1993;
+    vhState state;
+    state.SetStateFlags( VRHI_STATE_WRITE_MASK ).SetProgram( vhCreateGfxProgram( vs, ps ) )
+         .SetPushConstants( glm::vec4( 0, 1, 0, 1 ) );
+    for ( int layer = 0; layer < 2; ++layer )
+    for ( int mip = 0; mip < 2; ++mip )
+    {
+        state.SetColourAttachment( 0, rt, mip, layer ).SetClearColor( sentinels[layer * 2 + mip] );
+        vhSetState( sid, state );
+        vhClear( sid );
+    }
+
+    state.SetColourAttachment( 0, rt, 1, 1 ).SetViewRect( glm::vec4( 0, 0, 8, 8 ) )
+         .SetViewScissor( glm::vec4( 2, 2, 4, 4 ) ).SetClearColor( glm::vec4( 1, 0, 0, 1 ) );
+    vhSetState( sid, state );
+    vhDraw( sid, 3, 1, 0, 0, VRHI_DRAW_CLEAR_COLOR_LOAD );
+
+    for ( int layer = 0; layer < 2; ++layer )
+    for ( int mip = 0; mip < 2; ++mip )
+    {
+        EXPECT_TRUE( VerifyAttachmentPixels( rt, mip, layer, 16 >> mip, [&]( int x, int y ) -> uint32_t
+        {
+            if ( mip != 1 || layer != 1 ) return expected[layer * 2 + mip];
+            return x >= 2 && x < 6 && y >= 2 && y < 6 ? 0xFF00FF00 : 0xFF0000FF;
+        } ) );
+    }
+    EXPECT_EQ( g_vhErrorCounter.load(), errors );
+
+    vhDestroyTexture( rt ); vhDestroyShader( vs ); vhDestroyShader( ps );
+    vhFinish();
+}
+
+UTEST_F( Graphics, ColorAttachmentActionsRejected )
+{
+    if ( g_vhInit.nullMode ) { UTEST_SKIP( "Rendering requires GPU in Null RHI mode" ); }
+    const int size = 16;
+    vhTexture rt = CreateTestTexture( size, size, nvrhi::Format::RGBA8_UNORM );
+    vhTexture rt2 = CreateTestTexture( size, size, nvrhi::Format::RGBA8_UNORM );
+    vhTexture integer = CreateTestTexture( size, size, nvrhi::Format::R32_UINT );
+    vhTexture msaa = vhCreateTexture2D( vhAllocTexture(), "AttachmentMSAA", glm::ivec2( size ), 1,
+        nvrhi::Format::RGBA8_UNORM, VRHI_TEXTURE_RT, nullptr, 4 );
+    vhTexture depth = CreateTestTexture( size, size, nvrhi::Format::D32 );
+    vhShader vs = CreateTestShader( g_fullscreenVS, VRHI_SHADER_STAGE_VERTEX );
+    vhShader ps = CreateTestShader( g_pushConstPS, VRHI_SHADER_STAGE_PIXEL );
+    ASSERT_NE( vs, VRHI_INVALID_HANDLE );
+    ASSERT_NE( ps, VRHI_INVALID_HANDLE );
+
+    const vhStateId sid = 1994;
+    vhState state;
+    state.SetColourAttachment( 0, rt ).SetViewRect( glm::vec4( 0, 0, size, size ) )
+         .SetViewScissor( glm::vec4( 2, 2, 4, 4 ) ).SetStateFlags( VRHI_STATE_WRITE_MASK )
+         .SetPushConstants( glm::vec4( 0, 1, 0, 1 ) ).SetClearColor( glm::vec4( 1, 0, 0, 1 ) )
+         .SetProgram( vhCreateGfxProgram( vs, ps ) );
+    vhSetState( sid, state );
+    vhClear( sid );
+    vhFinish();
+    TestLogCapture log;
+
+    const uint32_t clearLoad = VRHI_DRAW_CLEAR_COLOR_LOAD;
+    auto fnReject = [&]( vhState invalid, const char* error )
+    {
+        vhSetState( sid, invalid, VRHI_DIRTY_ALL );
+        vhDraw( sid, 3, 1, 0, 0, clearLoad );
+        vhFinish();
+        EXPECT_EQ( log.ErrorCount(), 1 );
+        EXPECT_TRUE( log.Contains( error ) );
+        log.Clear();
+    };
+    state.SetClearColor( glm::vec4( 0, 0, 1, 1 ) );
+    fnReject( vhState( state ).SetColourAttachment( 0, VRHI_INVALID_HANDLE ), "valid writable colour attachment" );
+    fnReject( vhState( state ).SetColourAttachment( 1, rt2 ), "one colour attachment at slot zero" );
+    fnReject( vhState( state ).SetColourAttachment( 0, VRHI_INVALID_HANDLE ).SetColourAttachment( 1, rt2 ), "one colour attachment at slot zero" );
+    fnReject( vhState( state ).SetColourAttachment( 0, integer ), "float-compatible colour format" );
+    fnReject( vhState( state ).SetColourAttachment( 0, rt, 0, 0, nvrhi::Format::R32_FLOAT ), "Unsupported colour attachment format" );
+    fnReject( vhState( state ).SetColourAttachment( 0, msaa ), "valid single-sample colour slice" );
+    fnReject( vhState( state ).SetDepthAttachment( depth, 0, 0, nvrhi::Format::UNKNOWN, true ), "no other attachments" );
+    fnReject( vhState( state ).SetColourAttachment( 0, rt, 0, 0, nvrhi::Format::UNKNOWN, true ), "valid writable colour attachment" );
+    fnReject( vhState( state ).SetColourAttachment( 0, rt, 1 ), "valid single-sample colour slice" );
+    fnReject( vhState( state ).SetColourAttachment( 0, rt, 0, 1 ), "valid single-sample colour slice" );
+    fnReject( vhState( state ).SetViewClear( VRHI_CLEAR_COLOR | VRHI_CLEAR_UINT, glm::u8vec4( 1 ) ), "float-compatible colour format and clear value" );
+
+    vhDraw( VRHI_INVALID_HANDLE, 3, 1, 0, 0, clearLoad );
+    vhSetState( sid, state, VRHI_DIRTY_ALL );
+    vhDrawCommonInternal( sid, clearLoad | VRHI_DRAW_INDIRECT, 3, 1, 0, 0, 0, 0 );
+    vhDraw( sid, 3, 0, 0, 0, clearLoad );
+    vhFinish();
+    EXPECT_EQ( log.ErrorCount(), 3 );
+    EXPECT_TRUE( log.Contains( "invalid state ID" ) );
+    EXPECT_TRUE( log.Contains( "compatible flags" ) );
+    log.Clear();
+
+    // The rejected draws must leave the red background intact.
+    vhDraw( sid, 3 );
+    EXPECT_TRUE( VerifyAttachmentPixels( rt, 0, 0, size, []( int x, int y ) -> uint32_t
+    {
+        return x >= 2 && x < 6 && y >= 2 && y < 6 ? 0xFF00FF00 : 0xFF0000FF;
+    } ) );
+    EXPECT_EQ( log.ErrorCount(), 0 );
+
+    vhDestroyTexture( rt ); vhDestroyTexture( rt2 ); vhDestroyTexture( integer ); vhDestroyTexture( depth ); vhDestroyTexture( msaa );
+    vhDestroyShader( vs ); vhDestroyShader( ps );
+    vhFinish();
+}
+
 UTEST_F( Graphics, BareGlobals )
 {
     if ( !g_testInit ) return;

@@ -1387,10 +1387,21 @@ void vhDispatchIndirect( vhStateId stateID, vhBuffer indirectBuffer, uint64_t by
 
 void vhDraw( vhStateId state, uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation )
 {
+    vhDraw( state, vertexCount, instanceCount, startVertexLocation, startInstanceLocation, 0 );
+}
+
+void vhDraw( vhStateId state, uint32_t vertexCount, uint32_t instanceCount, uint32_t startVertexLocation, uint32_t startInstanceLocation, uint32_t flags )
+{
+    if ( !vhValidDrawColorActions( flags ) )
+    {
+        VRHI_ERR( "vhDraw(): Invalid colour attachment action flags\n" );
+        return;
+    }
+
     g_vhDrawCallsAccumulator.fetch_add( instanceCount, std::memory_order_relaxed );
     vhDrawCommonInternal(
         state,
-        0, // flags
+        flags,
         vertexCount,
         instanceCount,
         startVertexLocation,
